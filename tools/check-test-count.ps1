@@ -12,7 +12,7 @@ example to Microsoft Testing Platform) or a wrong filter can make `dotnet test` 
 Exit codes: 0 enough tests ran, 1 too few, 2 the file is missing, is not valid XML or has no counters.
 
 .EXAMPLE
-pwsh -File tools/check-test-count.ps1 -Trx TestResults/tests.trx -Minimum 80
+pwsh -File tools/check-test-count.ps1 -Trx TestResults/tests.trx -Minimum 175
 #>
 param(
     [Parameter(Mandatory)] [string] $Trx,

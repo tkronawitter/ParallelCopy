@@ -77,9 +77,10 @@ jobs:
           --logger "trx;LogFileName=tests.trx"
           --results-directory TestResults
 
+      # Same floor as ci.yml
       - name: Test count
         shell: pwsh
-        run: tools/check-test-count.ps1 -Trx TestResults/tests.trx -Minimum 80
+        run: tools/check-test-count.ps1 -Trx TestResults/tests.trx -Minimum 175
 
       - name: Upload test results
         if: failure()
