@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace ParallelCopy.Core
 {
@@ -25,7 +26,13 @@ namespace ParallelCopy.Core
         /// two outcomes apart from the exit code and would silently spend hours
         /// writing zeros.
         /// </param>
-        public static void Allocate(string path, long size, Logger logger, bool verbose = false, bool requireSvd = false)
+        /// <param name="ct">
+        /// Checked once per 16 MB block of the zero-fill fallback, which can run
+        /// for hours; throws OperationCanceledException. The caller deletes the
+        /// half-filled file.
+        /// </param>
+        public static void Allocate(string path, long size, Logger logger, bool verbose = false, bool requireSvd = false,
+                                    CancellationToken ct = default)
         {
             bool privOk = NativeMethods.EnableVolumeManagePrivilege();
 
@@ -61,6 +68,7 @@ namespace ParallelCopy.Core
                     var preSw = Stopwatch.StartNew();
                     while (remaining > 0)
                     {
+                        ct.ThrowIfCancellationRequested();
                         int toWrite = (int)Math.Min(remaining, zeroBuf.Length);
                         fs.Write(zeroBuf, 0, toWrite);
                         remaining -= toWrite;
