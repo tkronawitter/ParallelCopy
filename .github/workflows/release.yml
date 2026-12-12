@@ -142,6 +142,11 @@ jobs:
     needs: [test, build]
     runs-on: ubuntu-26.04
     timeout-minutes: 10
+    # Explicit bash runs with -o pipefail (the default shell does not), so a failing command
+    # inside a pipeline fails the step
+    defaults:
+      run:
+        shell: bash
     permissions:
       contents: write      # create the draft release
     outputs:
@@ -220,7 +225,17 @@ jobs:
             --draft --verify-tag $prerelease \
             --title "ParallelCopy $GITHUB_REF_NAME" \
             --notes-file notes.md --generate-notes $start
-          created=$(ids)
+          # The release list is eventually consistent: right after the create it can still miss
+          # the new draft. Wait until the draft shows up (up to about 2 minutes), then require
+          # exactly one release for the tag.
+          created=""
+          for wait in 2 4 8 16 30 30 30; do
+            created=$(ids)
+            [ -n "$created" ] && break
+            echo "the new draft is not listed yet, retrying in ${wait}s"
+            sleep "$wait"
+          done
+          [ -n "$created" ] || created=$(ids)
           if [ "$(echo "$created" | wc -w)" -ne 1 ]; then
             echo "::error::expected exactly one release for $GITHUB_REF_NAME, found: $(echo $created)"
             exit 1
@@ -238,6 +253,10 @@ jobs:
     needs: release
     runs-on: ubuntu-26.04
     environment: release
+    # Explicit bash runs with -o pipefail, as in the release job
+    defaults:
+      run:
+        shell: bash
     permissions:
       contents: write      # download the draft's assets, publish the release
       id-token: write      # Sigstore signing for the attestation
