@@ -12,14 +12,14 @@ Why the tool exists and how it compares to other tools: [docs/RATIONALE.md](docs
 
 - Windows Server 2012 R2 or later, or Windows 10/11
 - .NET Framework 4.8. It is in-box from Windows Server 2022; install it on Server 2012 R2 to 2019
-- Admin privileges recommended (enables instant pre-allocation via `SetFileValidData`)
+- Admin privileges recommended: they enable instant pre-allocation via `SetFileValidData`. The destination can then hold old disk content until every byte is written, see [Security notes](#security-notes)
 
 ## Install
 
 The releases are not code signed yet, see [Code signing policy](#code-signing-policy). Check the download before you run it.
 
 1. Download `ParallelCopy-<version>.zip` and `SHA256SUMS` from the [releases page](https://github.com/tkronawitter/ParallelCopy/releases).
-2. Compare the hash of the zip with the line in `SHA256SUMS`:
+2. Compare the hash of the zip with the line in `SHA256SUMS`. If they differ, do not run it; download again.
 
 ```powershell
 Get-FileHash .\ParallelCopy-<version>.zip -Algorithm SHA256
@@ -42,12 +42,19 @@ On Server 2012 R2, `Expand-Archive` needs WMF 5.1. Without it, extract the zip w
 
 Keep all extracted files together. The exe needs the DLLs and `ParallelCopy.exe.config` beside it.
 
+## Security notes
+
+- Instant pre-allocation can expose old disk content in the destination file until every byte is written, for example after an aborted copy. Copy only into directories that only operators can write to, or use `--zero-fill`.
+- Antivirus or EDR heuristics may flag the tool. See [docs/antivirus-false-positives.md](docs/antivirus-false-positives.md).
+- Details and how to report a vulnerability: [SECURITY.md](SECURITY.md).
+
 ## Uninstall
 
 Delete the extracted folder. There is no installer. A copy can leave these files behind:
 
 - `<dest>.parallelcopy.checkpoint` (and `.tmp`) next to the destination of an unfinished copy
 - the logfile you passed with `--log`
+- an unfinished destination file, which can hold old disk content (see [Security notes](#security-notes))
 
 ## Usage
 
@@ -92,18 +99,18 @@ ParallelCopy.exe --source D:\backups\db.mdf --dest E:\restore\db.mdf --quiet
 | `--force` | false | Overwrite an existing destination and start over. Removes any checkpoint and never resumes |
 | `--resume` | false | Continue an interrupted copy from its checkpoint, see [Resume](#resume-an-interrupted-copy) |
 | `--no-checkpoint` | false | Write no checkpoint, so the run cannot be resumed. `--noresume` is an alias |
-| `--delete-on-error` | false | Delete the destination after a failed chunk, another incomplete copy, or a size or hash mismatch of a copy run. Not applied on Ctrl+C (exit 6), or when pre-allocation fails |
+| `--delete-on-error` | false | Delete the destination after a failed chunk, an otherwise incomplete copy, or a size or hash mismatch of a copy run. Not applied on Ctrl+C (exit 6), or when pre-allocation fails. Not with `--no-prealloc` (exit code 3) |
 | `--dry-run` | false | Validate + show chunk plan only. With `--resume` it also checks the checkpoint. It writes and removes nothing. Not allowed with `--prealloc-only` (exit code 3) |
-| `--verify` | false | SHA256 verify after copy |
+| `--verify` | false | SHA256 verify after copy. Single-threaded per file; on multi-TB files it can take longer than the copy, see [Limits](docs/RATIONALE.md#limits) |
 | `--verify-only` | false | SHA256 verify without copying |
 | `--log` | | Write logfile to path |
 | `--verbose` | false | Show detailed diagnostics |
 | `--quiet` | false | Suppress progress and result output; use the exit code |
 | `--overlapped` | false | Experimental: overlap read and write per chunk. Not benchmarked as faster than the default |
-| `--prealloc-only` | false | Create and pre-allocate the destination, then exit. Needs `--dest` and `--size`, takes no `--source` |
-| `--size` | 0 | Destination size in bytes, for `--prealloc-only` |
-| `--no-prealloc` | false | Write into a destination that already exists at exactly the source size |
-| `--require-svd` | false | Fail with exit 8 instead of falling back to the zero-fill pre-allocation when `SetFileValidData` does not take effect |
+| `--prealloc-only` | false | Create and pre-allocate the destination, then exit. Needs `--dest` and `--size`, takes no `--source`. See [Push copies](#push-copies-to-a-unc-destination) |
+| `--size` | 0 | Destination size in bytes, for `--prealloc-only`. See [Push copies](#push-copies-to-a-unc-destination) |
+| `--no-prealloc` | false | Write into a destination that already exists at exactly the source size. See [Push copies](#push-copies-to-a-unc-destination) |
+| `--require-svd` | false | Fail with exit 8 instead of falling back to the zero-fill pre-allocation when `SetFileValidData` does not take effect. See [Push copies](#push-copies-to-a-unc-destination) |
 | `--zero-fill` | false | Pre-allocate by writing zeros instead of using `SetFileValidData`, without requesting `SeManageVolumePrivilege`. The destination never holds old disk content; the cost is one extra write of the full size before the copy. Not with `--require-svd`, `--no-prealloc` or `--resume` (exit code 3) |
 
 The tool refuses a destination that is the source file under another name (exit code 3). On file systems without file IDs it compares resolved paths only, see [SECURITY.md](SECURITY.md#paths-links-and-reparse-points).
@@ -122,15 +129,24 @@ ParallelCopy.exe --source D:\backups\db.mdf --dest E:\restore\db.mdf --resume --
 - there is no checkpoint (for example the run stopped before copying began), or it is corrupt, from another version, or a link or other reparse point,
 - the checkpoint belongs to a different copy: the source path, size or last-write time changed, the destination path changed, the destination was deleted and recreated, or the `--threads` value gives another chunk plan. A path spelled differently on the two runs also counts as a change (drive letter and UNC path, or short 8.3 name and long name).
 
-The message names what differs. Where the file system has no file IDs, a changed creation time of the destination also gives exit 9. Some non-Windows SMB servers can cause this as a false alarm. There is no override: if you are sure that nothing changed, start over with `--force`.
+The message names what differs. Where the file system has no file IDs, a changed creation time of the destination also gives exit 9. Some non-Windows SMB servers can cause this as a false alarm. There is no override. Even if you are sure that nothing changed, the only way on is to start over with `--force`.
 
 `--resume` cannot be combined with `--force`, `--no-checkpoint`, `--verify-only` or `--prealloc-only` (exit code 3). It trusts the checkpoint for the chunks listed as done, so add `--verify`; without it the tool prints a warning.
 
-Without `--resume`, a run that writes removes an existing checkpoint before its first write. If it cannot remove it, it exits 1 and writes nothing. A Ctrl+C before that point leaves destination and checkpoint as they were. The checkpoint stays after a failed chunk without `--delete-on-error` and after Ctrl+C during the copy. A size or hash mismatch of a copy or `--resume` run removes it. `--verify-only` never touches the checkpoint, so that a half-copied destination stays resumable; if it reports a mismatch on a finished copy, start over with `--force`. If the tool cannot remove the checkpoint after a mismatch, it prints an error naming the file: delete it before any `--resume`.
+What happens to the checkpoint:
+
+- **Runs without `--resume`** that write remove an existing checkpoint before the first write. If it cannot be removed, the run exits 1 and writes nothing. A Ctrl+C before that point leaves destination and checkpoint as they were.
+- **It stays** after a failed chunk without `--delete-on-error` and after Ctrl+C during the copy.
+- **It is removed** after a size or hash mismatch of a copy or `--resume` run. If the tool cannot remove it, it prints an error naming the file: delete it before any `--resume`.
+- **`--verify-only` never touches it**, so that a half-copied destination stays resumable. If it reports a mismatch on a finished copy, start over with `--force`.
 
 Up to version 1.1.x, `--force` also resumed. It no longer does, and `--resume` does not accept a checkpoint written by 1.1.x.
 
 `--resume` needs no additional free space. With `--force`, the space of the existing destination counts as free.
+
+### Cancelling with Ctrl+C
+
+If this run pre-allocated the destination (new, or overwritten with `--force`) and Ctrl+C comes before the copy has written to it, the destination is removed. A destination that already held data (`--resume`, `--no-prealloc`) is kept, and so is one cancelled during `--verify` after the copy; `--verify-only` can repeat the check. Ctrl+C after the work is done still exits 0. A second Ctrl+C or Ctrl+Break, or Ctrl+C before the run starts, kills the process (exit code -1073741510, 0xC000013A).
 
 ### Exit Codes
 
@@ -142,7 +158,7 @@ Up to version 1.1.x, `--force` also resumed. It no longer does, and `--resume` d
 | 3 | Invalid command line (unknown option, non-numeric or out-of-range value, missing `--source` or `--dest`), invalid path, source not found or access denied, source and destination are the same file, options that exclude each other, source locked or empty, destination directory missing, or the `--log` file cannot be opened |
 | 4 | Dest exists (without `--force` or `--resume`) |
 | 5 | Not enough disk space |
-| 6 | Cancelled by Ctrl+C. If this run pre-allocated the destination (new, or overwritten with `--force`) and Ctrl+C comes before the copy has written to it, the destination is removed. A destination that already held data (`--resume`, `--no-prealloc`) is kept, and so is one cancelled during `--verify` after the copy; `--verify-only` can repeat the check. Ctrl+C after the work is done still exits 0. A second Ctrl+C or Ctrl+Break, or Ctrl+C before the run starts, kills the process (exit code -1073741510, 0xC000013A) |
+| 6 | Cancelled by Ctrl+C. See [Cancelling](#cancelling-with-ctrlc) |
 | 7 | `--no-prealloc`: destination missing or of the wrong size |
 | 8 | `--require-svd`: `SetFileValidData` did not take effect; the destination was removed |
 | 9 | `--resume` is not possible: no matching checkpoint, or the destination is missing or of the wrong size. Use `--force` to start over |
@@ -154,7 +170,7 @@ support. Writing to a UNC destination therefore falls back to zero-filling the
 whole file, and over a network that fallback crosses the wire: for a multi-TB
 database file it roughly doubles the transfer.
 
-Split the work instead. On the receiving host, where the write is local:
+Split the work instead. Get the size in bytes on the sending host with `(Get-Item D:\data\db.mdf).Length`. Then, on the receiving host, where the write is local:
 
 ```
 ParallelCopy.exe --prealloc-only --dest E:\data\db.mdf --size 107374182400 --require-svd --log C:\temp\prealloc.log
@@ -165,6 +181,13 @@ Then on the sending host, which only writes data:
 ```
 ParallelCopy.exe --source D:\data\db.mdf --dest \\TARGET\E$\data\db.mdf --no-prealloc --force --no-checkpoint --threads 32
 ```
+
+`--force` is needed because the pre-allocated destination exists; with `--no-prealloc` it never re-allocates.
+
+This also makes the direction of the TCP connection selectable. The copy runs
+wherever the process is started, so a push has the sender open the connection to
+the receiver on 445 - which matters when firewall rules exist for only one
+direction.
 
 `--no-prealloc` refuses to run if the destination is missing or its size differs
 from the source (exit 7). It never re-allocates: a size mismatch means the two
@@ -197,11 +220,6 @@ to resume an interrupted push with `--resume --no-prealloc`.
 Give each concurrent copy its own `--log` path. Several processes can share one
 logfile since v1.1.1, but their lines then interleave.
 
-This also makes the direction of the TCP connection selectable. The copy runs
-wherever the process is started, so a push has the sender open the connection to
-the receiver on 445 - which matters when firewall rules exist for only one
-direction.
-
 ## Features
 
 - **Parallel byte-range copy** -- splits file into aligned chunks, copies concurrently
@@ -209,12 +227,6 @@ direction.
 - **Retry with backoff** -- transient I/O errors retry with exponential backoff (2^n seconds)
 - **Pre-allocation** -- `SetFileValidData` for instant allocation (admin) with zero-fill fallback, or `--zero-fill` to always write zeros
 - **NFS-safe** -- `Flush(true)` after each chunk forces OS write-cache flush
-
-## Security notes
-
-- Instant pre-allocation can expose old disk content in the destination file until every byte is written, for example after an aborted copy. Copy only into directories that only operators can write to, or use `--zero-fill`.
-- Antivirus or EDR heuristics may flag the tool. See [docs/antivirus-false-positives.md](docs/antivirus-false-positives.md).
-- Details and how to report a vulnerability: [SECURITY.md](SECURITY.md).
 
 ## Build
 

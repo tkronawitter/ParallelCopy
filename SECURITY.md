@@ -10,10 +10,11 @@ Only the latest release is supported.
 
 ## Run it only in trusted directories
 
-Instant pre-allocation needs an account that holds `SeManageVolumePrivilege`. Use the tool only with destination and log directories that only operators can write to. The same applies to the source if you rely on the copy's content.
+The destination can hold old disk content, and `--resume` trusts the checkpoint next to it (see below). Use the tool only with destination and log directories that only operators can write to. The same applies to the source if you rely on the copy's content.
 
 ## Privileged operations
 
+- Instant pre-allocation needs an account that holds `SeManageVolumePrivilege`.
 - The tool enables `SeManageVolumePrivilege` on its own process token only right before it calls `SetFileValidData`, that is, only in runs that pre-allocate without `--zero-fill`. This works only if the account already holds the privilege. It then stays enabled until the process exits. Runs with `--zero-fill`, `--no-prealloc`, `--resume`, `--verify-only` or `--dry-run` leave the token unchanged.
 - By default, pre-allocation calls `SetFileValidData`. If that call fails, the tool writes zeros over the whole destination instead. With `--require-svd` it stops with exit code 8 and removes the destination.
 
