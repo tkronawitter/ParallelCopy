@@ -1,0 +1,33 @@
+﻿
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ParallelCopy", "ParallelCopy\ParallelCopy.csproj", "{3D1E0EA1-A918-4C26-88A6-82ABE0055C66}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ParallelCopy.Tests", "ParallelCopy.Tests\ParallelCopy.Tests.csproj", "{8C2434EA-19E1-404F-9A14-47EAE56FC285}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+		ReleaseDeploy|Any CPU = ReleaseDeploy|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{3D1E0EA1-A918-4C26-88A6-82ABE0055C66}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{3D1E0EA1-A918-4C26-88A6-82ABE0055C66}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{3D1E0EA1-A918-4C26-88A6-82ABE0055C66}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{3D1E0EA1-A918-4C26-88A6-82ABE0055C66}.Release|Any CPU.Build.0 = Release|Any CPU
+		{3D1E0EA1-A918-4C26-88A6-82ABE0055C66}.ReleaseDeploy|Any CPU.ActiveCfg = ReleaseDeploy|Any CPU
+		{3D1E0EA1-A918-4C26-88A6-82ABE0055C66}.ReleaseDeploy|Any CPU.Build.0 = ReleaseDeploy|Any CPU
+		{8C2434EA-19E1-404F-9A14-47EAE56FC285}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{8C2434EA-19E1-404F-9A14-47EAE56FC285}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{8C2434EA-19E1-404F-9A14-47EAE56FC285}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{8C2434EA-19E1-404F-9A14-47EAE56FC285}.Release|Any CPU.Build.0 = Release|Any CPU
+		{8C2434EA-19E1-404F-9A14-47EAE56FC285}.ReleaseDeploy|Any CPU.ActiveCfg = Release|Any CPU
+		{8C2434EA-19E1-404F-9A14-47EAE56FC285}.ReleaseDeploy|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+EndGlobal

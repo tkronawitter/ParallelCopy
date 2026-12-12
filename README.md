@@ -1,0 +1,205 @@
+# ParallelCopy
+
+Copies single large files at maximum throughput by splitting them into parallel byte-range streams. Built for Windows Server environments with iSCSI/SAN and NFS datastores.
+
+**Proof of concept: 3.9x speedup** with 4 threads (539 MiB/s vs 138 MiB/s for `Copy-Item`, 25 GiB file). See [POC_RESULTS.md](POC_RESULTS.md).
+
+## Requirements
+
+- Windows Server 2012 R2 or later, or Windows 10/11
+- .NET Framework 4.8. It is in-box from Windows Server 2022; install it on Server 2012 R2 to 2019
+- Admin privileges recommended (enables instant pre-allocation via `SetFileValidData`)
+
+## Install
+
+The releases are not code signed yet. Check the download before you run it.
+
+1. Download `ParallelCopy-<version>.zip` and `SHA256SUMS` from the [releases page](https://github.com/tkronawitter/ParallelCopy/releases).
+2. Compare the hash of the zip with the line in `SHA256SUMS`:
+
+```powershell
+Get-FileHash .\ParallelCopy-<version>.zip -Algorithm SHA256
+```
+
+3. Optional, with the GitHub CLI: confirm that the zip was built by this repository's workflow.
+
+```powershell
+gh attestation verify .\ParallelCopy-<version>.zip --repo tkronawitter/ParallelCopy
+```
+
+4. Unblock the zip, then extract it:
+
+```powershell
+Unblock-File .\ParallelCopy-<version>.zip
+Expand-Archive .\ParallelCopy-<version>.zip -DestinationPath .\ParallelCopy
+```
+
+On Server 2012 R2, `Expand-Archive` needs WMF 5.1. Without it, extract the zip with Explorer.
+
+Keep all extracted files together. The exe needs the DLLs and `ParallelCopy.exe.config` beside it.
+
+## Uninstall
+
+Delete the extracted folder. There is no installer. A copy can leave these files behind:
+
+- `<dest>.parallelcopy.checkpoint` (and `.tmp`) next to the destination of an unfinished copy
+- the logfile you passed with `--log`
+
+## Usage
+
+```
+ParallelCopy.exe --source <path> --dest <path> [options]
+```
+
+### Examples
+
+```powershell
+# Basic copy with defaults (8 threads, 16 MB buffer)
+ParallelCopy.exe --source D:\backups\db.mdf --dest E:\restore\db.mdf
+
+# Copy + SHA256 verification
+ParallelCopy.exe --source D:\backups\db.mdf --dest E:\restore\db.mdf --verify
+
+# Dry run (show chunk plan, no data written)
+ParallelCopy.exe --source D:\backups\db.mdf --dest E:\restore\db.mdf --dry-run
+
+# Overwrite existing destination, 4 threads, with logfile
+ParallelCopy.exe --source D:\backups\db.mdf --dest E:\restore\db.mdf --force --threads 4 --log C:\temp\copy.log
+
+# Verify-only (compare existing source and dest without copying)
+ParallelCopy.exe --source D:\backups\db.mdf --dest E:\restore\db.mdf --verify-only
+
+# Silent mode (exit code only, for scripts)
+ParallelCopy.exe --source D:\backups\db.mdf --dest E:\restore\db.mdf --quiet
+```
+
+### Options
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--source` | *required* | Source file path |
+| `--dest` | *required* | Destination file path |
+| `--threads` | 8 | Parallel streams (1-128) |
+| `--buffer-mb` | 16 | Buffer per stream in MB (1-1024) |
+| `--retries` | 3 | Retry attempts per chunk (0-100) |
+| `--force` | false | Overwrite destination if exists |
+| `--noresume` | false | Ignore checkpoint, start fresh |
+| `--delete-on-error` | false | Delete the destination after a size or hash mismatch of a copy run or an incomplete copy. Not applied when a chunk fails, on Ctrl+C (exit 6), when pre-allocation fails, or when the checkpoint already marked every chunk as done |
+| `--dry-run` | false | Validate + show chunk plan only |
+| `--verify` | false | SHA256 verify after copy |
+| `--verify-only` | false | SHA256 verify without copying |
+| `--log` | | Write logfile to path |
+| `--verbose` | false | Show detailed diagnostics |
+| `--quiet` | false | Suppress progress and result output; use the exit code |
+| `--overlapped` | false | Experimental: overlap read and write per chunk. Not benchmarked as faster than the default |
+| `--prealloc-only` | false | Create and pre-allocate the destination, then exit. Needs `--dest` and `--size`, takes no `--source` |
+| `--size` | 0 | Destination size in bytes, for `--prealloc-only` |
+| `--no-prealloc` | false | Write into a destination that already exists at exactly the source size |
+| `--require-svd` | false | Fail with exit 8 instead of falling back to the zero-fill pre-allocation when `SetFileValidData` does not take effect |
+
+**Never point `--dest` at another name for the source file** (a UNC path, a mapped drive or a link), and check both paths before you use `--force`. The tool only compares the two path strings, so with `--force` it truncates the source.
+
+### Resume an interrupted copy
+
+ParallelCopy records each finished chunk in a checkpoint file. To continue an interrupted copy, run the same command again with `--force` and the same `--threads` value. A run started with `--noresume` cannot be resumed.
+
+The checkpoint identifies a copy only by file size and number of chunks. Resume only if neither the source nor the destination has changed since the interrupted run; otherwise run again with `--force --noresume`. Add `--verify` to a resumed copy if you can afford the hash pass.
+
+After exit code 2 (the destination does not match the source), run again with `--force --noresume`. Otherwise the checkpoint can mark every chunk as done, and the rerun reports success without copying anything.
+
+A resume or `--force` overwrite needs free space of at least the source size in addition to the existing destination. Otherwise it exits 5.
+
+### Exit Codes
+
+| Code | Meaning |
+|------|---------|
+| 0 | Success |
+| 1 | Copy incomplete, allocation failed, an unexpected error (for example the `--log` file cannot be created), or the command line could not be parsed (unknown option, non-numeric value) |
+| 2 | Size or SHA256 mismatch (file corrupt) |
+| 3 | Invalid parameters (out of range, missing `--source` or `--dest`) / source not found |
+| 4 | Dest exists (without `--force`) |
+| 5 | Not enough disk space |
+| 6 | Cancelled by Ctrl+C during the copy phase, or a chunk failed after all retries. Ctrl+C at other times, a second Ctrl+C or Ctrl+Break can end the process with exit code -1073741510 (0xC000013A) |
+| 7 | `--no-prealloc`: destination missing or of the wrong size |
+| 8 | `--require-svd`: `SetFileValidData` did not take effect; the destination was removed |
+
+### Push copies to a UNC destination
+
+Pre-allocation uses `SetFileValidData`, which the SMB redirector does not
+support. Writing to a UNC destination therefore falls back to zero-filling the
+whole file, and over a network that fallback crosses the wire: for a multi-TB
+database file it roughly doubles the transfer.
+
+Split the work instead. On the receiving host, where the write is local:
+
+```
+ParallelCopy.exe --prealloc-only --dest E:\data\db.mdf --size 107374182400 --require-svd --log C:\temp\prealloc.log
+```
+
+Then on the sending host, which only writes data:
+
+```
+ParallelCopy.exe --source D:\data\db.mdf --dest \\TARGET\E$\data\db.mdf --no-prealloc --force --noresume --threads 32
+```
+
+Always use `--noresume` with `--no-prealloc`. A checkpoint from an earlier push would skip chunks of a freshly pre-allocated destination, and the copy would report success.
+
+`--no-prealloc` refuses to run if the destination is missing or its size differs
+from the source (exit 7). It never re-allocates: a size mismatch means the two
+sides disagree about the file, and silently fixing that would restart the
+zero-fill this whole split exists to avoid. The free-space check is skipped in
+this mode, because the pre-allocated file already holds the space it needs.
+`--delete-on-error` is rejected together with it (exit 3): the destination
+belongs to the receiving side, and deleting it makes every retry fail with
+exit 7.
+
+`--require-svd` on the pre-allocation step is what makes the split provable.
+Without it, exit 0 covers both the instant allocation and the zero-fill
+fallback - the very case the split exists to avoid - and the only evidence is a
+line in the logfile. With it, a failed `SetFileValidData` is exit 8, the
+half-made destination is removed, and nothing spends hours writing zeros before
+anyone notices. It fails on a missing `SeManageVolumePrivilege` (error 1314)
+and on compressed, encrypted or sparse destinations, so probe it per target
+directory rather than once per host.
+
+Under `--noresume` no checkpoint file is written at all. In a push copy the
+checkpoint would be created over SMB in the data directory of the destination
+database, once per completed chunk, and never read back.
+
+Give each concurrent copy its own `--log` path. Several processes can share one
+logfile since v1.1.1, but their lines then interleave.
+
+This also makes the direction of the TCP connection selectable. The copy runs
+wherever the process is started, so a push has the sender open the connection to
+the receiver on 445 - which matters when firewall rules exist for only one
+direction.
+
+## Features
+
+- **Parallel byte-range copy** -- splits file into aligned chunks, copies concurrently
+- **Resume** -- checkpoint file tracks completed chunks, see [Resume](#resume-an-interrupted-copy)
+- **Retry with backoff** -- transient I/O errors retry with exponential backoff (2^n seconds)
+- **Pre-allocation** -- `SetFileValidData` for instant allocation (admin), zero-fill fallback
+- **NFS-safe** -- `Flush(true)` after each chunk forces OS write-cache flush
+
+## Security notes
+
+- Instant pre-allocation can expose old disk content in the destination file until every byte is written, for example after an aborted copy. Copy only into directories that only operators can write to.
+- Antivirus or EDR heuristics may flag the tool. See [docs/antivirus-false-positives.md](docs/antivirus-false-positives.md).
+- Details and how to report a vulnerability: [SECURITY.md](SECURITY.md).
+
+## Build
+
+Needs the .NET 8 SDK (pinned in `global.json`).
+
+```powershell
+dotnet build                                     # Debug build
+dotnet test                                      # Run tests
+dotnet build ParallelCopy.sln -c ReleaseDeploy   # Release folder (exe + DLLs)
+```
+
+Output: `ParallelCopy\bin\ReleaseDeploy\net48\`. The `Release` configuration packs the DLLs into a single exe; it is not published yet.
+
+## License
+
+[MIT](LICENSE). Third-party components and their licenses: [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).

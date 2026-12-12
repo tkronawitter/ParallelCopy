@@ -1,0 +1,105 @@
+using System;
+using System.CommandLine;
+using System.CommandLine.Parsing;
+using ParallelCopy.Core;
+
+namespace ParallelCopy
+{
+    internal static class Program
+    {
+        // Keep in sync with <Version> in ParallelCopy.csproj.
+        private const string Version = "1.1.1";
+        private static readonly Option<string> SourceOpt = new Option<string>("--source", "Source file path");
+        private static readonly Option<string> DestOpt = new Option<string>("--dest", "Destination file path");
+        private static readonly Option<int> ThreadsOpt = new Option<int>("--threads", () => 8, "Parallel streams");
+        private static readonly Option<int> BufferMbOpt = new Option<int>("--buffer-mb", () => 16, "Buffer per stream in MB");
+        private static readonly Option<int> RetriesOpt = new Option<int>("--retries", () => 3, "Retry attempts per chunk");
+        private static readonly Option<bool> ForceOpt = new Option<bool>("--force", () => false, "Overwrite destination if exists");
+        private static readonly Option<bool> NoresumeOpt = new Option<bool>("--noresume", () => false, "Ignore checkpoint, start fresh");
+        private static readonly Option<bool> DeleteOnErrorOpt = new Option<bool>("--delete-on-error", () => false, "Delete dest on abort");
+        private static readonly Option<bool> DryRunOpt = new Option<bool>("--dry-run", () => false, "Validate + show plan, don't copy");
+        private static readonly Option<bool> VerifyOpt = new Option<bool>("--verify", () => false, "SHA256 verify after copy (reads both files single-threaded, may take longer than copy)");
+        private static readonly Option<bool> VerifyOnlyOpt = new Option<bool>("--verify-only", () => false, "SHA256 verify without copying (reads both files single-threaded)");
+        private static readonly Option<string> LogOpt = new Option<string>("--log", "Write logfile to path");
+        private static readonly Option<bool> QuietOpt = new Option<bool>("--quiet", () => false, "No console output, exit code only");
+        private static readonly Option<bool> VerboseOpt = new Option<bool>("--verbose", () => false, "Show detailed diagnostics");
+        private static readonly Option<bool> OverlappedOpt = new Option<bool>("--overlapped", () => false, "Opt-in, experimental: overlap read and write per chunk instead of the default serial (alternating) path. Not benchmarked as faster than the default.");
+        private static readonly Option<bool> NoPreallocOpt = new Option<bool>("--no-prealloc", () => false, "Write into an already pre-allocated destination of exactly the source size. For push copies to a UNC destination, where SetFileValidData is unavailable and the zero-fill fallback would cross the wire.");
+        private static readonly Option<bool> PreallocOnlyOpt = new Option<bool>("--prealloc-only", () => false, "Create and pre-allocate the destination, then exit. Needs --dest and --size, takes no --source. Run this on the receiving host; the counterpart to --no-prealloc.");
+        private static readonly Option<long> SizeOpt = new Option<long>("--size", () => 0L, "Destination size in bytes for --prealloc-only.");
+        private static readonly Option<bool> RequireSvdOpt = new Option<bool>("--require-svd", () => false, "Fail with exit 8 instead of falling back to the zero-fill pre-allocation when SetFileValidData does not take effect. Use it wherever the instant allocation is a requirement rather than an optimisation.");
+
+        private static int Main(string[] args)
+        {
+            // Handle --version before System.CommandLine (avoids conflict with built-in --version)
+            if (args.Length == 1 && args[0] == "--version")
+            {
+                Console.WriteLine("ParallelCopy v" + Version);
+                Console.WriteLine("Copyright (c) 2026 Thomas Kronawitter. MIT License.");
+                Console.WriteLine("Built with assistance from Claude (Anthropic).");
+                return 0;
+            }
+
+            NativeMethods.EnableVolumeManagePrivilege();
+
+            var rootCmd = new RootCommand("ParallelCopy v" + Version + " - parallel byte-range file copy")
+            {
+                SourceOpt, DestOpt, ThreadsOpt, BufferMbOpt, RetriesOpt,
+                ForceOpt, NoresumeOpt, DeleteOnErrorOpt, DryRunOpt,
+                VerifyOpt, VerifyOnlyOpt, LogOpt, QuietOpt, VerboseOpt,
+                OverlappedOpt, NoPreallocOpt, PreallocOnlyOpt, SizeOpt, RequireSvdOpt
+            };
+
+            rootCmd.SetHandler(ctx =>
+            {
+                var r = ctx.ParseResult;
+
+                // --prealloc-only runs where the source is unreachable by design,
+                // so it requires --dest and --size instead of --source.
+                bool preallocOnly = r.GetValueForOption(PreallocOnlyOpt);
+                if (preallocOnly)
+                {
+                    if (string.IsNullOrEmpty(r.GetValueForOption(DestOpt)))
+                    {
+                        Console.WriteLine("ERROR: --dest is required for --prealloc-only.");
+                        ctx.ExitCode = 3;
+                        return;
+                    }
+                }
+                else if (string.IsNullOrEmpty(r.GetValueForOption(SourceOpt)) || string.IsNullOrEmpty(r.GetValueForOption(DestOpt)))
+                {
+                    Console.WriteLine("ERROR: --source and --dest are required.");
+                    ctx.ExitCode = 3;
+                    return;
+                }
+
+                var options = new CopyOptions
+                {
+                    Source = r.GetValueForOption(SourceOpt),
+                    Dest = r.GetValueForOption(DestOpt),
+                    Threads = r.GetValueForOption(ThreadsOpt),
+                    BufferMb = r.GetValueForOption(BufferMbOpt),
+                    Retries = r.GetValueForOption(RetriesOpt),
+                    Force = r.GetValueForOption(ForceOpt),
+                    NoResume = r.GetValueForOption(NoresumeOpt),
+                    DeleteOnError = r.GetValueForOption(DeleteOnErrorOpt),
+                    DryRun = r.GetValueForOption(DryRunOpt),
+                    Verify = r.GetValueForOption(VerifyOpt),
+                    VerifyOnly = r.GetValueForOption(VerifyOnlyOpt),
+                    LogPath = r.GetValueForOption(LogOpt),
+                    Quiet = r.GetValueForOption(QuietOpt),
+                    Verbose = r.GetValueForOption(VerboseOpt),
+                    Overlapped = r.GetValueForOption(OverlappedOpt),
+                    NoPrealloc = r.GetValueForOption(NoPreallocOpt),
+                    PreallocOnly = preallocOnly,
+                    Size = r.GetValueForOption(SizeOpt),
+                    RequireSvd = r.GetValueForOption(RequireSvdOpt)
+                };
+
+                ctx.ExitCode = FileCopyOrchestrator.Execute(options);
+            });
+
+            return rootCmd.Invoke(args);
+        }
+    }
+}

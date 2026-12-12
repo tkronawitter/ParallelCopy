@@ -1,0 +1,13 @@
+# Normalise text files to LF in the repository; check out with native line endings
+* text=auto
+
+*.cs      text diff=csharp
+*.csproj  text
+*.md      text
+*.ps1     text eol=crlf
+*.sln     text eol=crlf
+
+*.dll     binary
+*.exe     binary
+*.png     binary
+*.zip     binary

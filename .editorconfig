@@ -1,0 +1,32 @@
+root = true
+
+[*]
+charset = utf-8
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 4
+
+[*.{csproj,props,targets,xml,config,json,yml,yaml}]
+indent_size = 2
+
+[*.md]
+trim_trailing_whitespace = false
+
+# Windows PowerShell 5.1 reads BOM-less files as ANSI, so a non-ASCII character
+# (an em-dash, say) breaks string parsing there. The BOM makes it read UTF-8.
+[*.ps1]
+charset = utf-8-bom
+
+[*.sln]
+indent_style = tab
+charset = utf-8-bom
+
+[*.cs]
+# C# 9 on .NET Framework 4.8: block-scoped namespaces only (file-scoped needs C# 10)
+csharp_style_namespace_declarations = block_scoped:warning
+csharp_new_line_before_open_brace = all
+csharp_prefer_braces = true:suggestion
+dotnet_sort_system_directives_first = true
+csharp_style_var_for_built_in_types = true:silent
+csharp_style_var_when_type_is_apparent = true:silent
