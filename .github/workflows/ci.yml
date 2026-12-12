@@ -79,11 +79,11 @@ jobs:
           --results-directory TestResults
 
       # Tripwire: a framework, runner or SDK change can discover 0 tests and still pass. The floor
-      # sits a little below the current count (83); raise it when the count has grown well past
-      # it, lower it only together with the commit that removes tests.
+      # sits a little below the current count (182); raise it when the count has grown well past
+      # it, lower it only together with the commit that removes tests. Keep release.yml in step.
       - name: Test count
         shell: pwsh
-        run: tools/check-test-count.ps1 -Trx TestResults/tests.trx -Minimum 80
+        run: tools/check-test-count.ps1 -Trx TestResults/tests.trx -Minimum 175
 
       # This restore audits all packages, transitive ones included, of both projects (the test
       # project's too). The Release restore cannot yet: Costura.Fody 5.7.0 pulls in packages with
