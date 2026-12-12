@@ -37,7 +37,9 @@ updates:
         update-types: [minor, patch]
 
   # The .NET SDK pinned in /global.json. Majors ignored: the .NET 10 SDK test host crashes the
-  # net48 test run (see ci.yml); a major bump is a deliberate change.
+  # net48 test run (see ci.yml); a major bump is a deliberate change. It also changes the runtime
+  # identifier the SDK records, so both lock files in ParallelCopy/ need regenerating with
+  # --force-evaluate (see ci.yml).
   - package-ecosystem: dotnet-sdk
     directory: /
     schedule:

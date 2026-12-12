@@ -1,0 +1,23 @@
+<Project>
+
+  <PropertyGroup>
+    <!-- Every restore writes or checks a lock file; CI restores with locked mode. -->
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+  </PropertyGroup>
+
+  <!-- .NET Framework 4.8 reference assemblies always from this package. Without the explicit
+       reference the SDK adds it only on machines without the installed 4.8 targeting pack, so
+       the lock files would differ between machines. -->
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+  </ItemGroup>
+
+  <!-- CI builds (git checkout required): deterministic output with source paths mapped to /_/.
+       This holds for ReleaseDeploy, the shipped form. In the Costura-packed Release exe, Fody
+       writes the absolute obj path of the pdb back into the exe. Local builds keep real paths
+       for debugging. -->
+  <PropertyGroup Condition="'$(GITHUB_ACTIONS)' == 'true'">
+    <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
+  </PropertyGroup>
+
+</Project>

@@ -7,11 +7,11 @@ on:
   # filtered-out pull request would never get it and could not merge.
   pull_request:
     branches: [main]
-  # Weekly run on main: restore audits the direct package references against the advisory
-  # database, so a new advisory for one of them fails a run even when no pull request comes
-  # along. Transitive packages are not audited (NuGetAuditMode defaults to direct for net48).
-  # Monday 04:41 UTC, off the top of
-  # the hour, where GitHub delays or drops scheduled runs under load.
+  # Weekly run on main: restore audits the packages against the advisory database, so a new
+  # advisory fails a run even when no pull request comes along. ReleaseDeploy (shipped) audits
+  # all packages, Release only its direct references (see the restore steps).
+  # Monday 04:41 UTC, off the top of the hour, where GitHub delays or drops scheduled runs
+  # under load.
   schedule:
     - cron: "41 4 * * 1"
 
@@ -50,14 +50,24 @@ jobs:
         shell: pwsh
         run: New-Item -ItemType Directory -Force -Path C:\temp | Out-Null
 
-      # Two configurations, two restores: Costura.Fody and Fody are referenced only outside
-      # ReleaseDeploy, so the asset files differ. -warnaserror: an audit warning (known
-      # vulnerability, NU1901-NU1904) or any other restore warning fails the restore.
+      - name: Version check
+        shell: pwsh
+        run: tools/check-version.ps1
+
+      # Two configurations, two restores, two lock files: Costura.Fody and Fody are referenced
+      # only outside ReleaseDeploy, so ReleaseDeploy has packages.ReleaseDeploy.lock.json.
+      # --locked-mode fails when a lock file is out of date. Dependabot regenerates only
+      # packages.lock.json; after a bump of Newtonsoft.Json or System.CommandLine, regenerate the
+      # other one with: dotnet restore ParallelCopy.sln -p:Configuration=ReleaseDeploy --force-evaluate
+      # Never pass --force-evaluate here: it rewrites the lock file instead of checking it.
+      # -warnaserror: an audit warning (known vulnerability, NU1901-NU1904) or any other restore
+      # warning fails the restore.
       - name: Restore (Release)
-        run: dotnet restore ParallelCopy.sln -p:Configuration=Release -warnaserror
+        run: dotnet restore ParallelCopy.sln -p:Configuration=Release --locked-mode -warnaserror
 
       # Release builds the Costura-packed exe. It is not shipped yet; CI builds it so the
-      # configuration does not rot.
+      # configuration does not rot. Before it ships: Fody writes the absolute pdb path into this
+      # exe, so it is not path-free like ReleaseDeploy.
       - name: Build (Release, packed)
         run: dotnet build ParallelCopy.sln -c Release --no-restore -warnaserror
 
@@ -74,8 +84,11 @@ jobs:
         shell: pwsh
         run: tools/check-test-count.ps1 -Trx TestResults/tests.trx -Minimum 80
 
+      # This restore audits all packages, transitive ones included, of both projects (the test
+      # project's too). The Release restore cannot yet: Costura.Fody 5.7.0 pulls in packages with
+      # known advisories.
       - name: Restore (ReleaseDeploy)
-        run: dotnet restore ParallelCopy.sln -p:Configuration=ReleaseDeploy -warnaserror
+        run: dotnet restore ParallelCopy.sln -p:Configuration=ReleaseDeploy --locked-mode -p:NuGetAuditMode=all -warnaserror
 
       # The unpacked build that the releases ship (exe + .config + DLLs).
       - name: Build (ReleaseDeploy, shipped form)
