@@ -4,6 +4,8 @@ Copies single large files at maximum throughput by splitting them into parallel 
 
 **Proof of concept: 3.9x speedup** with 4 threads (539 MiB/s vs 138 MiB/s for `Copy-Item`, 25 GiB file). See [POC_RESULTS.md](POC_RESULTS.md).
 
+Why the tool exists and how it compares to other tools: [docs/RATIONALE.md](docs/RATIONALE.md).
+
 ## Requirements
 
 - Windows Server 2012 R2 or later, or Windows 10/11
