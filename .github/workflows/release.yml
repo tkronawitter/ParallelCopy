@@ -1,0 +1,325 @@
+name: release
+
+# Builds the release zip from a version tag, creates a draft release and, after a review in the
+# environment "release", attests the draft's assets and publishes it. Push an annotated tag such
+# as v1.2.0 or v1.2.0-rc.1 on a commit on main; the tag's base version (without "v" and without
+# the -rc.N suffix) must equal <Version> in ParallelCopy.csproj and the Version constant in
+# Program.cs, so a release candidate carries the final release's version numbers. A tag with a
+# hyphen becomes a pre-release and is never marked latest. Once immutable releases are on (repo
+# setting), a published release and its tag can no longer change or be reused.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+# Blocks all cache access: nothing here uses a cache, and none can leak into a release
+cache-mode: none
+
+# One run per tag at a time, never cancelled. A second run for the same tag (tag deleted and pushed
+# again) waits instead of cancelling the first, which may be inside gh release create or waiting
+# for the reviewer.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # origin/main is needed for the ancestor check
+          fetch-depth: 0
+
+      # Accident guard, not enforcement: this file runs from the tagged commit, so a tampered
+      # commit could drop this step; the tag ruleset is the enforcement. The regex is also what
+      # keeps the tag name safe in the sed of the release notes (no "/", "&" or newline).
+      - name: Tag name and commit on main
+        run: |
+          echo "$GITHUB_REF_NAME" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.?(0|[1-9][0-9]?))?$' \
+            || { echo "::error::tag $GITHUB_REF_NAME is not vX.Y.Z or vX.Y.Z-(alpha|beta|rc)N (no leading zeros, N at most 99)"; exit 1; }
+          git merge-base --is-ancestor HEAD origin/main \
+            || { echo "::error::tag $GITHUB_REF_NAME points to a commit that is not on main"; exit 1; }
+
+  # The tests and the Costura-packed Release build run in a job of their own, so neither the test
+  # code nor the Fody weavers run in the workspace that builds and packs the shipped form.
+  test:
+    needs: gate
+    # Same pinned image label as ci.yml; move both together
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: Test scratch folder
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force -Path C:\temp | Out-Null
+
+      - name: Restore (Release)
+        run: dotnet restore ParallelCopy.sln -p:Configuration=Release --locked-mode -warnaserror
+
+      - name: Build (Release)
+        run: dotnet build ParallelCopy.sln -c Release --no-restore -warnaserror
+
+      - name: Test
+        run: >
+          dotnet test ParallelCopy.sln -c Release --no-build
+          --logger "trx;LogFileName=tests.trx"
+          --results-directory TestResults
+
+      - name: Test count
+        shell: pwsh
+        run: tools/check-test-count.ps1 -Trx TestResults/tests.trx -Minimum 80
+
+      - name: Upload test results
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results
+          path: TestResults
+          retention-days: 7
+
+  # The shipped form only: deterministic (ContinuousIntegrationBuild), audited including transitive
+  # packages, packed and checked.
+  build:
+    needs: gate
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: SDK in use
+        shell: pwsh
+        run: dotnet --version
+
+      - name: Version matches tag
+        shell: pwsh
+        run: tools/check-version.ps1 -Tag $env:GITHUB_REF_NAME
+
+      - name: Restore (ReleaseDeploy)
+        run: dotnet restore ParallelCopy.sln -p:Configuration=ReleaseDeploy --locked-mode -p:NuGetAuditMode=all -warnaserror
+
+      - name: Build (ReleaseDeploy)
+        run: dotnet build ParallelCopy.sln -c ReleaseDeploy --no-restore -warnaserror
+
+      # Checks the build output, the .config (sku v4.8) and the exe version, then writes and
+      # checks the zip: exe, .config, six DLLs, LICENSE, THIRD-PARTY-NOTICES.txt, no pdb
+      # The exe carries the base version (1.2.0 for v1.2.0-rc.1); the zip is named after the tag
+      - name: Package
+        shell: pwsh
+        run: |
+          $label = $env:GITHUB_REF_NAME -replace '^v', ''
+          $version = $label -replace '-(alpha|beta|rc)\.?(0|[1-9][0-9]?)$', ''
+          tools/package-release.ps1 -Version $version -Label $label -Output dist
+
+      # One day: the release holds the zip; the run artifact only carries it to the next job
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-zip
+          path: dist/ParallelCopy-*.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  # Creates the release as a draft and hands its id and the asset hashes to the publish job.
+  release:
+    needs: [test, build]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write      # create the draft release
+    outputs:
+      release-id: ${{ steps.draft.outputs.release-id }}
+      sums: ${{ steps.checksums.outputs.sums }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The release is created through gh with the job token; git never pushes
+          persist-credentials: false
+          # The start of the pull request list is the previous final tag (git describe)
+          fetch-depth: 0
+
+      # By name: a re-run would otherwise also fetch artifacts of a failed attempt (test-results)
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-zip
+          path: release-assets
+
+      # if-no-files-found only catches an empty upload, not a wrong or extra file
+      - name: Expected assets present
+        working-directory: release-assets
+        run: |
+          want="ParallelCopy-${GITHUB_REF_NAME#v}.zip"
+          actual=$(find . -mindepth 1 -maxdepth 1 -printf '%P\n' | LC_ALL=C sort)
+          if [ "$actual" != "$want" ]; then
+            echo "::error::release assets differ from the expected list"
+            diff <(echo "$want") <(echo "$actual") || true
+            exit 1
+          fi
+
+      # SHA256SUMS covers the zip; the zip's and the list's own hashes go to the publish job,
+      # which compares them with the draft's assets before attesting and publishing
+      - name: Checksums
+        id: checksums
+        working-directory: release-assets
+        run: |
+          find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\0' | sort -z | xargs -0 -r sha256sum -- > SHA256SUMS
+          cat SHA256SUMS
+          sums=$(sha256sum -- * | LC_ALL=C sort -k 2 | awk '{printf "%s %s;", $1, $2}')
+          echo "sums=$sums" >> "$GITHUB_OUTPUT"
+
+      # The pull request list starts at the nearest final tag before this one, so every release
+      # candidate and the final release list everything since the last final release. Empty
+      # before the first final release: then GitHub picks the start itself.
+      - name: Release notes
+        run: |
+          sed -e "s/@TAG@/${GITHUB_REF_NAME}/g" -e "s/@VERSION@/${GITHUB_REF_NAME#v}/g" .github/release-notes.md > notes.md
+          start=$(git describe --tags --abbrev=0 --match 'v*' --exclude '*-*' "${GITHUB_REF_NAME}^" 2>/dev/null || true)
+          echo "pull requests since: ${start:-none, GitHub picks the start}"
+          echo "NOTES_START=$start" >> "$GITHUB_ENV"
+
+      # Draft explicitly: an immutable release cannot take assets after publishing. GitHub appends
+      # the merged pull requests since NOTES_START after the notes file, grouped by
+      # .github/release.yml. No release (draft or not) may exist for the tag before, and exactly
+      # one after: the publish job then works on that release id, never on a lookup by tag name.
+      # A failure inside gh release create can leave a draft with part of the assets: delete that
+      # draft before a re-run.
+      - name: Create draft release
+        id: draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ids() { gh api --paginate "repos/$GH_REPO/releases" --jq ".[] | select(.tag_name == \"$GITHUB_REF_NAME\") | .id"; }
+          existing=$(ids)
+          if [ -n "$existing" ]; then
+            echo "::error::a release for $GITHUB_REF_NAME already exists (ids: $(echo $existing)); delete the leftover draft first"
+            exit 1
+          fi
+          prerelease=""
+          case "$GITHUB_REF_NAME" in *-*) prerelease="--prerelease" ;; esac
+          start=""
+          [ -n "$NOTES_START" ] && start="--notes-start-tag $NOTES_START"
+          gh release create "$GITHUB_REF_NAME" release-assets/* \
+            --draft --verify-tag $prerelease \
+            --title "ParallelCopy $GITHUB_REF_NAME" \
+            --notes-file notes.md --generate-notes $start
+          created=$(ids)
+          if [ "$(echo "$created" | wc -w)" -ne 1 ]; then
+            echo "::error::expected exactly one release for $GITHUB_REF_NAME, found: $(echo $created)"
+            exit 1
+          fi
+          echo "release-id=$created" >> "$GITHUB_OUTPUT"
+
+  # Waits for the required reviewer of the environment. Approve only after inspecting the draft
+  # (assets, notes including the generated pull request list): with immutable releases on, a
+  # published release and its tag can no longer change. The job token, and with it the OIDC token
+  # for the attestation, only exists once the job starts after the approval. This job checks out
+  # no repo code.
+  # No timeout-minutes on purpose: a wrong guess about whether the wait for the reviewer counts
+  # against it would fail a finished release at its last step.
+  publish:
+    needs: release
+    runs-on: ubuntu-26.04
+    environment: release
+    permissions:
+      contents: write      # download the draft's assets, publish the release
+      id-token: write      # Sigstore signing for the attestation
+      attestations: write  # store the attestation
+    env:
+      RELEASE_ID: ${{ needs.release.outputs.release-id }}
+      SUMS: ${{ needs.release.outputs.sums }}
+    steps:
+      # The tag may have moved during the wait for the reviewer, and the draft may have been
+      # edited: publish only the release this run created, for the commit it built, with the
+      # assets it hashed. assets.txt records the draft's asset ids and digests for the re-check
+      # right before publishing.
+      - name: Check tag and draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # An annotated tag points to a tag object; follow it to the commit
+          ref=$(gh api "repos/$GH_REPO/git/ref/tags/$GITHUB_REF_NAME" --jq '"\(.object.type) \(.object.sha)"')
+          read -r type sha <<<"$ref"
+          if [ "$type" = "tag" ]; then sha=$(gh api "repos/$GH_REPO/git/tags/$sha" --jq .object.sha); fi
+          if [ "$sha" != "$GITHUB_SHA" ]; then
+            echo "::error::tag $GITHUB_REF_NAME now points to $sha, this run built $GITHUB_SHA"
+            exit 1
+          fi
+          state=$(gh api "repos/$GH_REPO/releases/$RELEASE_ID" --jq '"\(.draft) \(.tag_name)"')
+          if [ "$state" != "true $GITHUB_REF_NAME" ]; then
+            echo "::error::release $RELEASE_ID is not the draft for $GITHUB_REF_NAME ($state)"
+            exit 1
+          fi
+          gh api "repos/$GH_REPO/releases/$RELEASE_ID" --jq '.assets[] | "\(.id) \(.size) \(.digest) \(.name)"' | LC_ALL=C sort > assets.txt
+          mkdir assets
+          while read -r id size digest name; do
+            case "$name" in */*|.*|"") echo "::error::unexpected asset name '$name'"; exit 1 ;; esac
+            gh api -H "Accept: application/octet-stream" "repos/$GH_REPO/releases/assets/$id" > "assets/$name"
+          done < assets.txt
+          actual=$(cd assets && sha256sum -- * | LC_ALL=C sort -k 2 | awk '{printf "%s %s;", $1, $2}')
+          if [ "$actual" != "$SUMS" ]; then
+            echo "::error::the draft's assets differ from what the release job uploaded"
+            echo "expected: $SUMS"
+            echo "actual:   $actual"
+            exit 1
+          fi
+          echo "draft assets match: $actual"
+
+      # After the review, on the files the draft holds: a failed attestation publishes nothing
+      - name: Attest provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: assets/*
+
+      # The API has no compare-and-swap on publish: check tag and assets once more right before
+      # the PATCH to keep the window small; the verify step below detects a change inside it
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ref=$(gh api "repos/$GH_REPO/git/ref/tags/$GITHUB_REF_NAME" --jq '"\(.object.type) \(.object.sha)"')
+          read -r type sha <<<"$ref"
+          if [ "$type" = "tag" ]; then sha=$(gh api "repos/$GH_REPO/git/tags/$sha" --jq .object.sha); fi
+          if [ "$sha" != "$GITHUB_SHA" ]; then
+            echo "::error::tag $GITHUB_REF_NAME moved to $sha after the check"
+            exit 1
+          fi
+          now=$(gh api "repos/$GH_REPO/releases/$RELEASE_ID" --jq '.assets[] | "\(.id) \(.size) \(.digest) \(.name)"' | LC_ALL=C sort)
+          if [ "$now" != "$(cat assets.txt)" ]; then
+            echo "::error::the draft's assets changed after the check"
+            exit 1
+          fi
+          latest=true
+          case "$GITHUB_REF_NAME" in *-*) latest=false ;; esac
+          gh api -X PATCH "repos/$GH_REPO/releases/$RELEASE_ID" -F draft=false -f make_latest="$latest" --jq '"published \(.tag_name): \(.html_url)"'
+
+      # Proves the published release is immutable and holds exactly the checked files, and fails
+      # visibly if the tag or an asset changed during the publish window (the only remedy then is
+      # deleting the release, which uses up the tag name). Also fails when immutable releases are
+      # off. Pre-release tags skip it: the rc rehearsal runs before immutable releases are on.
+      - name: Verify published release
+        if: ${{ !contains(github.ref_name, '-') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release verify "$GITHUB_REF_NAME"
+          for f in assets/*; do gh release verify-asset "$GITHUB_REF_NAME" "$f"; done

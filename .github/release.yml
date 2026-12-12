@@ -1,0 +1,13 @@
+# Categories for the pull request list that GitHub generates into each draft release.
+# Dependabot labels its pull requests "dependencies"; every other pull request goes to "Changes".
+changelog:
+  categories:
+    - title: Changes
+      labels:
+        - "*"
+      exclude:
+        labels:
+          - dependencies
+    - title: Dependencies
+      labels:
+        - dependencies

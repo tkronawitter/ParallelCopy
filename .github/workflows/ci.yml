@@ -27,6 +27,7 @@ permissions:
 jobs:
   build-test:
     # Pinned image label, so a new default image does not change CI without a repo change.
+    # Move it together with the Windows jobs in release.yml.
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -93,6 +94,14 @@ jobs:
       # The unpacked build that the releases ship (exe + .config + DLLs).
       - name: Build (ReleaseDeploy, shipped form)
         run: dotnet build ParallelCopy.sln -c ReleaseDeploy --no-restore -warnaserror
+
+      # The release packaging and its checks (file list, .config sku v4.8, exe version, zip
+      # contents) on every pull request, so a broken zip shows up before a tag does
+      - name: Package (release zip check)
+        shell: pwsh
+        run: |
+          $version = ([xml] (Get-Content ParallelCopy/ParallelCopy.csproj -Raw)).SelectSingleNode('/Project/PropertyGroup/Version').InnerText.Trim()
+          tools/package-release.ps1 -Version $version -Output dist
 
       - name: Upload test results
         if: failure()
