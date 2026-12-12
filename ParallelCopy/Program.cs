@@ -1,5 +1,6 @@
 using System;
 using System.CommandLine;
+using System.CommandLine.Builder;
 using System.CommandLine.Parsing;
 using ParallelCopy.Core;
 
@@ -99,7 +100,22 @@ namespace ParallelCopy
                 ctx.ExitCode = FileCopyOrchestrator.Execute(options);
             });
 
-            return rootCmd.Invoke(args);
+            // UseDefaults() minus three parts, with parse errors on exit 3:
+            // - UseParseErrorReporting(3): an unknown option or a bad value
+            //   ("--threads abc") is a parameter error like every other one,
+            //   not exit 1 (copy error).
+            // - No CancelOnProcessTermination: Ctrl+C belongs to UserCancel.
+            // - No directives and no RegisterWithDotnetSuggest, which writes a
+            //   registration file for the dotnet-suggest global tool.
+            var parser = new CommandLineBuilder(rootCmd)
+                .UseVersionOption()
+                .UseHelp()
+                .UseTypoCorrections()
+                .UseParseErrorReporting(3)
+                .UseExceptionHandler(errorExitCode: 1)
+                .Build();
+
+            return parser.Invoke(args);
         }
     }
 }
