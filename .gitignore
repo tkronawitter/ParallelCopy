@@ -462,3 +462,8 @@ $RECYCLE.BIN/
 ## PowerShell redirection artefact
 ##
 $null
+
+##
+## Release zip written by tools/package-release.ps1
+##
+dist/
