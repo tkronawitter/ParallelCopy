@@ -18,7 +18,18 @@ namespace ParallelCopy.Core
         public int BufferMb { get; set; } = 16;
         public int Retries { get; set; } = 3;
         public bool Force { get; set; }
-        public bool NoResume { get; set; }
+        /// <summary>
+        /// Write no checkpoint (--no-checkpoint, alias --noresume). An existing
+        /// checkpoint is still removed, as on every run without --resume.
+        /// </summary>
+        public bool NoCheckpoint { get; set; }
+
+        /// <summary>
+        /// Continue an interrupted copy from its checkpoint. Never allocates or
+        /// truncates; a missing or non-matching checkpoint, or a destination
+        /// that is missing or of the wrong size, is exit 9.
+        /// </summary>
+        public bool Resume { get; set; }
         public bool DeleteOnError { get; set; }
         public bool DryRun { get; set; }
         public bool Verify { get; set; }
@@ -81,6 +92,12 @@ namespace ParallelCopy.Core
         /// like the user pressing Ctrl+C once. <c>default</c> in normal runs.
         /// </summary>
         internal CancellationToken TestCancelToken { get; set; }
+
+        /// <summary>
+        /// Files below this size are copied as one stream. A knob only so tests
+        /// can build multi-chunk plans from small files.
+        /// </summary>
+        internal long SingleStreamThreshold { get; set; } = 1L * 1024 * 1024 * 1024;
     }
 
     internal static class FileCopyOrchestrator
@@ -197,6 +214,18 @@ namespace ParallelCopy.Core
             if (cancel.Requested)
                 return Cancelled("before pre-allocation", logger, options.Quiet);
 
+            // Re-allocating with FileMode.Create keeps the destination's file ID
+            // and creation time, so a checkpoint from an earlier copy would still
+            // match the zeroed file and a later --resume would skip chunks that
+            // hold no data. It must be gone before the allocation. (On the
+            // receiving host this is the same file the sender writes over SMB.)
+            var checkpointMgr = new CheckpointManager(destPath, logger);
+            if (!checkpointMgr.Delete())
+            {
+                WriteError("Cannot remove the old checkpoint " + checkpointMgr.CheckpointPath + "; not re-allocating the destination while it exists.", logger, options.Quiet);
+                return 1;
+            }
+
             try
             {
                 FileAllocator.Allocate(destPath, options.Size, logger, options.Verbose, options.RequireSvd, cancel.Cts.Token);
@@ -239,6 +268,29 @@ namespace ParallelCopy.Core
 
         private static int ExecuteCore(CopyOptions options, Logger logger, UserCancel cancel)
         {
+            // --resume never truncates and needs a source and a checkpoint, so it
+            // excludes every option that does the opposite.
+            if (options.Resume)
+            {
+                string conflict = options.Force ? "--force" :
+                                  options.NoCheckpoint ? "--no-checkpoint" :
+                                  options.VerifyOnly ? "--verify-only" :
+                                  options.PreallocOnly ? "--prealloc-only" : null;
+                if (conflict != null)
+                {
+                    WriteError("--resume and " + conflict + " are mutually exclusive.", logger, options.Quiet);
+                    return 3;
+                }
+            }
+
+            // --prealloc-only has no plan to show; with --dry-run it would
+            // still truncate and re-allocate the destination.
+            if (options.PreallocOnly && options.DryRun)
+            {
+                WriteError("--prealloc-only and --dry-run are mutually exclusive.", logger, options.Quiet);
+                return 3;
+            }
+
             // ---- Phase 0: prealloc-only ----
             // Deliberately ahead of every source check. This mode runs on the
             // receiving host of a push copy, which has no route to the source at
@@ -373,10 +425,9 @@ namespace ParallelCopy.Core
             }
 
             // Small files: single stream (parallel overhead not worth it below 1 GB)
-            const long singleStreamThreshold = 1L * 1024 * 1024 * 1024;
-            if (fileSize < singleStreamThreshold && options.Threads > 1)
+            if (fileSize < options.SingleStreamThreshold && options.Threads > 1)
             {
-                if (options.Verbose)
+                if (options.Verbose && !options.Quiet)
                     Console.WriteLine("File < 1 GB, using single stream.");
                 options.Threads = 1;
             }
@@ -400,21 +451,66 @@ namespace ParallelCopy.Core
                 return RunVerify(sourcePath, destPath, fileSize, logger, options.Quiet, options.Verbose, cancel.Cts.Token);
             }
 
-            if (File.Exists(destPath) && !options.Force)
+            var checkpointMgr = new CheckpointManager(destPath, logger);
+            bool destExists = File.Exists(destPath);
+
+            if (destExists && !options.Force && !options.Resume)
             {
-                WriteError("Destination file already exists. Use --force to overwrite.", logger, options.Quiet);
+                if (checkpointMgr.Exists)
+                    WriteError("Destination file already exists and a checkpoint of an interrupted copy is present. Use --resume to continue it or --force to start over.", logger, options.Quiet);
+                else
+                    WriteError("Destination file already exists. Use --force to overwrite.", logger, options.Quiet);
                 return 4;
             }
 
-            // Space check. Skipped under --no-prealloc: the destination is
-            // already allocated at full size, so the space it needs is gone from
-            // the free figure and the check would fail on a perfectly good setup.
-            if (!string.IsNullOrEmpty(destDir) && !options.NoPrealloc)
+            // --no-prealloc: the receiving side created the file at its final
+            // size. A destination that is missing or of the wrong size is a hard
+            // stop, never a silent re-allocation: it means the pre-allocation step
+            // and this copy disagree about the file. Checked before the checkpoint
+            // is read, so an old checkpoint can never skip this check.
+            if (options.NoPrealloc)
+            {
+                if (!destExists)
+                {
+                    WriteError("--no-prealloc: destination does not exist: " + destPath, logger, options.Quiet);
+                    return 7;
+                }
+                long noPreallocLen = new FileInfo(destPath).Length;
+                if (noPreallocLen != fileSize)
+                {
+                    WriteError("--no-prealloc: destination size " + noPreallocLen.ToString("N0") + " does not match source " + fileSize.ToString("N0") + ".", logger, options.Quiet);
+                    return 7;
+                }
+            }
+
+            // --resume never allocates or truncates: what is there must be the
+            // half-copied destination, at its final size.
+            if (options.Resume)
+            {
+                if (!destExists)
+                {
+                    WriteError("Nothing to resume: the destination does not exist. Start a new copy without --resume.", logger, options.Quiet);
+                    return 9;
+                }
+                long resumeLen = new FileInfo(destPath).Length;
+                if (resumeLen != fileSize)
+                {
+                    WriteError("Cannot resume: destination size " + resumeLen.ToString("N0") + " does not match source " + fileSize.ToString("N0") + ". Use --force to start over.", logger, options.Quiet);
+                    return 9;
+                }
+            }
+
+            // Space check. Skipped when nothing is allocated (--no-prealloc,
+            // --resume): the destination already holds its full size, so the
+            // space it needs is gone from the free figure. Under --force the
+            // existing destination is recreated, so its size counts as free.
+            if (!string.IsNullOrEmpty(destDir) && !options.NoPrealloc && !options.Resume)
             {
                 ulong freeBytes = FileAllocator.GetAvailableDiskSpace(destDir);
-                if (freeBytes > 0 && (long)freeBytes < fileSize)
+                long reusable = destExists ? new FileInfo(destPath).Length : 0;
+                if (freeBytes > 0 && (long)freeBytes + reusable < fileSize)
                 {
-                    WriteError("Not enough space. Need " + FormatBytes(fileSize) + ", have " + FormatBytes((long)freeBytes) + ".", logger, options.Quiet);
+                    WriteError("Not enough space. Need " + FormatBytes(fileSize) + ", have " + FormatBytes((long)freeBytes + reusable) + ".", logger, options.Quiet);
                     return 5;
                 }
             }
@@ -437,6 +533,26 @@ namespace ParallelCopy.Core
             }
             logger?.Log("Plan: " + chunks.Length + " chunks, " + FormatBytes(fileSize) + ", buffer=" + options.BufferMb + "MB, threads=" + options.Threads);
 
+            // ---- Phase 3: Resume ----
+            long sourceLastWrite = File.GetLastWriteTimeUtc(sourcePath).Ticks;
+            var completedChunks = new HashSet<int>();
+
+            if (options.Resume)
+            {
+                var expected = BuildBinding(sourcePath, fileSize, sourceLastWrite, destPath, chunks.Length);
+                var load = checkpointMgr.Load(expected);
+                if (load.Status != CheckpointLoadStatus.Ok)
+                {
+                    WriteError("Cannot resume: " + DescribeLoadFailure(load) + " Use --force to start over.", logger, options.Quiet);
+                    return 9;
+                }
+                if (!options.Verify)
+                    WriteWarning("--resume without --verify trusts the checkpoint for the chunks it lists as done. Add --verify to check the whole file.", logger, options.Quiet);
+                completedChunks = load.Completed;
+                if (!options.Quiet)
+                    Console.WriteLine("Resuming: " + completedChunks.Count + "/" + chunks.Length + " chunks already complete.");
+            }
+
             if (options.DryRun)
             {
                 if (!options.Quiet)
@@ -445,112 +561,61 @@ namespace ParallelCopy.Core
                     if (options.Verbose)
                     {
                         for (int i = 0; i < chunks.Length; i++)
-                            Console.WriteLine("  Chunk " + i + ": offset " + chunks[i].Start.ToString("N0") + " length " + chunks[i].Length.ToString("N0"));
+                            Console.WriteLine("  Chunk " + i + ": offset " + chunks[i].Start.ToString("N0") + " length " + chunks[i].Length.ToString("N0") +
+                                              (completedChunks.Contains(i) ? " (done)" : ""));
                     }
                 }
                 return 0;
             }
 
-            // ---- Phase 3: Resume ----
-            var checkpointMgr = new CheckpointManager(destPath, logger, options.Verbose);
-            HashSet<int> completedChunks;
-            bool isResuming = false;
-
-            if (options.NoResume)
-            {
-                completedChunks = new HashSet<int>();
-                checkpointMgr.Delete();
-            }
-            else
-            {
-                completedChunks = checkpointMgr.Load(fileSize, chunks.Length);
-                isResuming = completedChunks.Count > 0;
-            }
-
-            // Filter chunks to only those not yet completed
             var pendingChunks = chunks.Where(c => !completedChunks.Contains(c.Index)).ToArray();
-            if (pendingChunks.Length == 0)
-            {
-                if (!options.Quiet) Console.WriteLine("All chunks already complete (from checkpoint).");
-                checkpointMgr.Delete();
 
-                if (options.Verify)
-                {
-                    options.PhaseHook?.Invoke("verify");
-                    return RunVerify(sourcePath, destPath, fileSize, logger, options.Quiet, options.Verbose, cancel.Cts.Token);
-                }
-                return 0;
-            }
-
-            options.PhaseHook?.Invoke("allocate");
-            if (cancel.Requested)
-                return Cancelled("before pre-allocation", logger, options.Quiet);
-
-            // ---- Phase 4: Allocate ----
             bool allocatedThisRun = false;
-            // --no-prealloc: the receiving side already created the file at its
-            // final size. Allocating here would truncate and, over SMB where
-            // SetFileValidData is unavailable, write the whole size as zeros
-            // across the wire. A destination that is missing or of the wrong size
-            // is a hard stop, never a silent re-allocation: it means the
-            // pre-allocation step and this copy disagree about the file.
-            if (options.NoPrealloc)
+            if (pendingChunks.Length > 0)
             {
-                if (!File.Exists(destPath))
+                options.PhaseHook?.Invoke("allocate");
+                if (cancel.Requested)
+                    return Cancelled("before pre-allocation", logger, options.Quiet);
+
+                if (!options.Resume)
                 {
-                    WriteError("--no-prealloc: destination does not exist: " + destPath, logger, options.Quiet);
-                    return 7;
+                    // A run that does not resume starts over: any checkpoint for
+                    // this destination is stale from here on. It must be gone
+                    // before the first write - FileMode.Create keeps the file ID
+                    // and creation time of an existing destination, so a
+                    // surviving checkpoint would still match the new file.
+                    // After the cancel check, so a Ctrl+C before this point
+                    // leaves both destination and checkpoint as they were.
+                    bool hadCheckpoint = checkpointMgr.Exists;
+                    if (!checkpointMgr.Delete())
+                    {
+                        WriteError("Cannot remove the old checkpoint " + checkpointMgr.CheckpointPath + "; not overwriting the destination while it exists.", logger, options.Quiet);
+                        return 1;
+                    }
+                    if (hadCheckpoint)
+                        logger?.Log("Removed the checkpoint of an earlier run (no --resume).");
                 }
-                long destLen = new FileInfo(destPath).Length;
-                if (destLen != fileSize)
+
+                // ---- Phase 4: Allocate ----
+                // Not under --no-prealloc (the receiving side did it; checked
+                // above) and never under --resume (checked above).
+                if (options.NoPrealloc)
                 {
-                    WriteError("--no-prealloc: destination size " + destLen.ToString("N0") + " does not match source " + fileSize.ToString("N0") + ".", logger, options.Quiet);
-                    return 7;
+                    logger?.Log("Pre-allocation skipped (--no-prealloc), destination verified at " + FormatBytes(fileSize) + ".");
+                    if (!options.Quiet) Console.WriteLine("Pre-allocation skipped, destination already at full size.");
                 }
-                logger?.Log("Pre-allocation skipped (--no-prealloc), destination verified at " + FormatBytes(fileSize) + ".");
-                if (!options.Quiet) Console.WriteLine("Pre-allocation skipped, destination already at full size.");
-            }
-            else if (!isResuming)
-            {
-                if (!options.Quiet) Console.WriteLine("Pre-allocating destination file...");
-                try
+                else if (!options.Resume)
                 {
-                    FileAllocator.Allocate(destPath, fileSize, logger, options.Verbose, options.RequireSvd, cancel.Cts.Token);
-                }
-                catch (OperationCanceledException)
-                {
-                    // This run created the file (FileMode.Create); half zero-filled
-                    // it holds nothing worth keeping.
-                    TryDelete(destPath);
-                    return Cancelled("during pre-allocation, destination removed", logger, options.Quiet);
-                }
-                catch (ValidDataUnavailableException ex)
-                {
-                    TryDelete(destPath);
-                    WriteError("Pre-allocation could not use SetFileValidData: " + ex.Message, logger, options.Quiet);
-                    return 8;
-                }
-                catch (Exception ex)
-                {
-                    WriteError("Pre-allocation failed: " + ex.Message, logger, options.Quiet);
-                    return 1;
-                }
-                allocatedThisRun = true;
-            }
-            else
-            {
-                // Verify dest file exists and has correct size for resume
-                if (!File.Exists(destPath) || new FileInfo(destPath).Length != fileSize)
-                {
-                    WriteWarning("Dest file size mismatch for resume, re-allocating.", logger, options.Quiet);
+                    if (!options.Quiet) Console.WriteLine("Pre-allocating destination file...");
                     try
                     {
                         FileAllocator.Allocate(destPath, fileSize, logger, options.Verbose, options.RequireSvd, cancel.Cts.Token);
                     }
                     catch (OperationCanceledException)
                     {
+                        // This run created the file (FileMode.Create); half zero-filled
+                        // it holds nothing worth keeping.
                         TryDelete(destPath);
-                        checkpointMgr.Delete();
                         return Cancelled("during pre-allocation, destination removed", logger, options.Quiet);
                     }
                     catch (ValidDataUnavailableException ex)
@@ -565,13 +630,61 @@ namespace ParallelCopy.Core
                         return 1;
                     }
                     allocatedThisRun = true;
-                    // Reset - need to redo all chunks since we recreated the file
-                    completedChunks.Clear();
-                    pendingChunks = chunks;
-                    checkpointMgr.Delete();
                 }
+
+                int copyResult = RunCopy(options, logger, cancel, checkpointMgr, sourcePath, destPath, fileSize, sourceLastWrite,
+                                         chunks, pendingChunks, completedChunks, bufferSize, allocatedThisRun);
+                if (copyResult != 0)
+                    return copyResult;
+            }
+            else
+            {
+                // --resume, and the checkpoint lists every chunk as done.
+                if (!options.Quiet) Console.WriteLine("All chunks already complete (from checkpoint).");
             }
 
+            return FinishCopy(options, logger, cancel, checkpointMgr, sourcePath, destPath, fileSize);
+        }
+
+        private static CheckpointBinding BuildBinding(string sourcePath, long fileSize, long sourceLastWrite, string destPath, int chunkCount)
+        {
+            var destIdentity = FileIdentity.FromPath(destPath, out _);
+            long destCreation = File.Exists(destPath) ? File.GetCreationTimeUtc(destPath).Ticks : 0;
+            return new CheckpointBinding(sourcePath, fileSize, sourceLastWrite, destPath,
+                                         destIdentity?.ToPersistentId(), destCreation, chunkCount, ChunkPlanner.DefaultAlignment);
+        }
+
+        private static string DescribeLoadFailure(CheckpointLoadResult load)
+        {
+            switch (load.Status)
+            {
+                case CheckpointLoadStatus.Missing:
+                    return "no checkpoint found next to the destination.";
+                case CheckpointLoadStatus.Corrupt:
+                    return "the checkpoint is corrupt (" + load.Detail + ").";
+                case CheckpointLoadStatus.OldSchema:
+                    return "the checkpoint was written by another version of the tool (" + load.Detail + ").";
+                case CheckpointLoadStatus.ReparsePoint:
+                    return "the checkpoint is a link or junction and is not trusted.";
+                case CheckpointLoadStatus.Mismatch:
+                    return "the checkpoint belongs to a different copy: " + load.Detail + "." +
+                           " Usual causes: the source changed, a different --threads value or a file under 1 GB (single stream)," +
+                           " the destination was recreated, or the two runs spelled a path differently" +
+                           " (a drive letter vs. a UNC path, a short 8.3 name vs. the long name).";
+                default:
+                    return load.Status.ToString();
+            }
+        }
+
+        /// <summary>
+        /// Copies the pending chunks. Returns 0 when every chunk completed and the
+        /// run was not cancelled; otherwise the exit code (1 or 6).
+        /// </summary>
+        private static int RunCopy(CopyOptions options, Logger logger, UserCancel cancel, CheckpointManager checkpointMgr,
+                                   string sourcePath, string destPath, long fileSize, long sourceLastWrite,
+                                   ChunkDefinition[] chunks, ChunkDefinition[] pendingChunks, HashSet<int> completedChunks,
+                                   int bufferSize, bool allocatedThisRun)
+        {
             // ---- Phase 5: Copy ----
             // Size the buffer pool for what this run actually requests, before any
             // worker starts renting. ArrayPool<byte>.Shared would silently refuse
@@ -590,10 +703,30 @@ namespace ParallelCopy.Core
                 if (allocatedThisRun)
                 {
                     TryDelete(destPath);
-                    checkpointMgr.Delete();
                     return Cancelled("before the copy started, destination removed", logger, options.Quiet);
                 }
                 return Cancelled("before the copy started", logger, options.Quiet);
+            }
+
+            // The binding is taken now: after allocation the destination's file
+            // ID and creation time are final for this copy.
+            var binding = options.NoCheckpoint ? null : BuildBinding(sourcePath, fileSize, sourceLastWrite, destPath, chunks.Length);
+            int checkpointBroken = 0;
+
+            // Written once before the first chunk, so a run killed before any
+            // chunk finishes (with large chunks that can be minutes) can still be
+            // resumed instead of ending in exit 9.
+            if (binding != null)
+            {
+                try
+                {
+                    checkpointMgr.Save(binding, () => completedChunks);
+                }
+                catch (Exception ex)
+                {
+                    checkpointBroken = 1;
+                    WriteWarning("Checkpoint could not be written, continuing without it: " + ex.Message, logger, options.Quiet);
+                }
             }
 
             if (!options.Quiet) Console.WriteLine("Copying...");
@@ -629,15 +762,27 @@ namespace ParallelCopy.Core
                             serial: !options.Overlapped);
 
                         // ---- Phase 6: Checkpoint after each chunk ----
+                        // Under --no-checkpoint nothing ever reads this back. In a
+                        // push copy it would be written over SMB into the data
+                        // directory of the destination database, once per chunk,
+                        // for nothing.
                         if (results[taskIdx].Success)
                         {
                             completedSet[chunk.Index] = true;
-                            // Under --noresume nothing ever reads this back. In a
-                            // push copy it would be written over SMB into the data
-                            // directory of the destination database, once per
-                            // chunk, for nothing.
-                            if (!options.NoResume)
-                                checkpointMgr.Save(fileSize, chunks.Length, completedSet.Keys);
+                            if (binding != null && Volatile.Read(ref checkpointBroken) == 0)
+                            {
+                                try
+                                {
+                                    checkpointMgr.Save(binding, () => completedSet.Keys);
+                                }
+                                catch (Exception ex)
+                                {
+                                    // The checkpoint only saves work on a later
+                                    // --resume; the copy itself goes on.
+                                    if (Interlocked.Exchange(ref checkpointBroken, 1) == 0)
+                                        WriteWarning("Checkpoint could not be written, continuing without it: " + ex.Message, logger, options.Quiet);
+                                }
+                            }
                         }
                     });
                 }
@@ -697,7 +842,7 @@ namespace ParallelCopy.Core
                 }
 
                 WriteError("Copy incomplete: chunk failure (" + firstError + ").", logger, options.Quiet);
-                if (options.DeleteOnError) TryDelete(destPath);
+                DeleteOnError(options, destPath, checkpointMgr);
                 return 1;
             }
 
@@ -714,7 +859,7 @@ namespace ParallelCopy.Core
             if (finalSnap.TotalBytes < fileSize && !cancelled)
             {
                 WriteError("Copy incomplete: " + FormatBytes(finalSnap.TotalBytes) + " of " + FormatBytes(fileSize), logger, options.Quiet);
-                if (options.DeleteOnError) TryDelete(destPath);
+                DeleteOnError(options, destPath, checkpointMgr);
                 return 1;
             }
 
@@ -722,12 +867,30 @@ namespace ParallelCopy.Core
                 Console.WriteLine("DONE in " + finalSnap.ElapsedSeconds.ToString("F1") + "s. Copied " +
                                   FormatBytes(finalSnap.TotalBytes) + " at " + finalSnap.MBps.ToString("F0") + " MB/s avg.");
             logger?.Log("Copy complete: " + FormatBytes(finalSnap.TotalBytes) + " in " + finalSnap.ElapsedSeconds.ToString("F1") + "s (" + finalSnap.MBps.ToString("F0") + " MB/s).");
+            return 0;
+        }
 
-            // Verify dest size
+        /// <summary>
+        /// The common end of a copy and of a --resume whose checkpoint lists
+        /// every chunk as done: size check, optional verify, checkpoint cleanup.
+        /// Exit 2 deletes the checkpoint - a destination known to be wrong must
+        /// never be "resumed" into a success.
+        /// </summary>
+        private static int FinishCopy(CopyOptions options, Logger logger, UserCancel cancel, CheckpointManager checkpointMgr,
+                                      string sourcePath, string destPath, long fileSize)
+        {
+            if (!File.Exists(destPath))
+            {
+                WriteError("Destination disappeared: " + destPath, logger, options.Quiet);
+                DropCheckpointAfterMismatch(checkpointMgr, logger, options.Quiet);
+                return 2;
+            }
+
             var destInfo = new FileInfo(destPath);
             if (destInfo.Length != fileSize)
             {
                 WriteError("Size mismatch! Source=" + fileSize + " Dest=" + destInfo.Length, logger, options.Quiet);
+                DropCheckpointAfterMismatch(checkpointMgr, logger, options.Quiet);
                 if (options.DeleteOnError) TryDelete(destPath);
                 return 2;
             }
@@ -737,29 +900,57 @@ namespace ParallelCopy.Core
             {
                 options.PhaseHook?.Invoke("verify");
                 int verifyResult = RunVerify(sourcePath, destPath, fileSize, logger, options.Quiet, options.Verbose, cancel.Cts.Token);
-                // Exit 6 keeps the destination: the copy itself completed, only
-                // the check was interrupted, and --verify-only can repeat it.
+                // Exit 6 keeps the destination and the checkpoint: the copy
+                // itself completed, only the check was interrupted, and
+                // --verify-only (or --resume --verify) can repeat it.
                 if (verifyResult == 6)
                     return 6;
                 if (verifyResult != 0)
                 {
+                    DropCheckpointAfterMismatch(checkpointMgr, logger, options.Quiet);
                     if (options.DeleteOnError) TryDelete(destPath);
                     return verifyResult;
                 }
             }
 
             // ---- Phase 8: Cleanup ----
-            checkpointMgr.Delete();
+            if (!checkpointMgr.Delete())
+                WriteWarning("Could not remove the checkpoint " + checkpointMgr.CheckpointPath + "; delete it by hand.", logger, options.Quiet);
 
             // DBCC recommendation for SQL files
             string ext = Path.GetExtension(destPath)?.ToLowerInvariant();
             if (ext == ".mdf" || ext == ".ldf" || ext == ".ndf")
             {
-                if (options.Verbose)
+                if (options.Verbose && !options.Quiet)
                     Console.WriteLine("TIP: After attaching this database, run DBCC CHECKDB to verify integrity.");
             }
 
             return 0;
+        }
+
+        /// <summary>
+        /// After exit 2 the checkpoint must not survive: it lists every chunk as
+        /// done, and a later --resume without --verify would turn the known-bad
+        /// destination into exit 0. If it cannot be removed (an antivirus or
+        /// backup agent holding it), the operator has to hear about it.
+        /// </summary>
+        private static void DropCheckpointAfterMismatch(CheckpointManager checkpointMgr, Logger logger, bool quiet)
+        {
+            if (!checkpointMgr.Delete())
+                WriteError("Could not remove the checkpoint " + checkpointMgr.CheckpointPath +
+                           ". Delete it before any --resume: it would treat this bad destination as complete.", logger, quiet);
+        }
+
+        /// <summary>
+        /// --delete-on-error after exit 1: the destination goes, and with it the
+        /// checkpoint that described it.
+        /// </summary>
+        private static void DeleteOnError(CopyOptions options, string destPath, CheckpointManager checkpointMgr)
+        {
+            if (!options.DeleteOnError)
+                return;
+            TryDelete(destPath);
+            checkpointMgr.Delete();
         }
 
         private static bool HasConsoleBuffer()

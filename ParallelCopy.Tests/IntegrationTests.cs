@@ -93,10 +93,14 @@ namespace ParallelCopy.Tests
 
             // Save checkpoint
             var checkpointMgr = new CheckpointManager(dst, null);
-            checkpointMgr.Save(fileSize, chunks.Length, new[] { 0, 1 });
+            var binding = new CheckpointBinding(src, fileSize, File.GetLastWriteTimeUtc(src).Ticks,
+                                                dst, null, File.GetCreationTimeUtc(dst).Ticks, chunks.Length, 4096);
+            checkpointMgr.Save(binding, () => new[] { 0, 1 });
 
             // Load checkpoint and resume remaining chunks
-            var completed = checkpointMgr.Load(fileSize, chunks.Length);
+            var load = checkpointMgr.Load(binding);
+            Assert.Equal(CheckpointLoadStatus.Ok, load.Status);
+            var completed = load.Completed;
             Assert.Equal(2, completed.Count);
 
             var pending = chunks.Where(c => !completed.Contains(c.Index)).ToArray();
