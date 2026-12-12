@@ -69,16 +69,62 @@ namespace ParallelCopy.Core
         /// fallback, and the push design rests on the former.
         /// </summary>
         public bool RequireSvd { get; set; }
+
+        /// <summary>
+        /// Test hook: called with "allocate", "copy" and "verify" when that
+        /// phase starts. Null in normal runs.
+        /// </summary>
+        internal Action<string> PhaseHook { get; set; }
+
+        /// <summary>
+        /// Test hook standing in for Ctrl+C: cancelling it is treated exactly
+        /// like the user pressing Ctrl+C once. <c>default</c> in normal runs.
+        /// </summary>
+        internal CancellationToken TestCancelToken { get; set; }
     }
 
     internal static class FileCopyOrchestrator
     {
         public static int Execute(CopyOptions options)
         {
-            using (var logger = new Logger(options.LogPath))
+            // A --log path that cannot be opened is a parameter error (3), not a
+            // copy error: nothing has been touched yet.
+            Logger logger;
+            try
             {
-                return ExecuteCore(options, logger);
+                logger = new Logger(options.LogPath);
             }
+            catch (Exception ex) when (IsPathException(ex))
+            {
+                WriteError("Cannot open log file: " + ex.Message, null, options.Quiet);
+                return 3;
+            }
+
+            // Registered before the first check, so Ctrl+C in any phase - not
+            // only during the copy - ends with exit 6 instead of the process
+            // being killed with STATUS_CONTROL_C_EXIT.
+            using (logger)
+            using (var cancel = new UserCancel(logger, options.Quiet, options.TestCancelToken))
+            {
+                return ExecuteCore(options, logger, cancel);
+            }
+        }
+
+        /// <summary>
+        /// Exceptions a bad path or missing permission raises while opening or
+        /// resolving a file. During validation they mean exit 3.
+        /// </summary>
+        private static bool IsPathException(Exception ex)
+        {
+            return ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException ||
+                   ex is NotSupportedException || ex is System.Security.SecurityException;
+        }
+
+        private static int Cancelled(string where, Logger logger, bool quiet)
+        {
+            if (!quiet) Console.WriteLine("CANCELLED " + where + ".");
+            logger?.Log("Cancelled " + where + ".");
+            return 6;
         }
 
         /// <summary>
@@ -86,7 +132,7 @@ namespace ParallelCopy.Core
         /// receiving host of a push copy, where the write is local and
         /// SetFileValidData therefore works.
         /// </summary>
-        private static int ExecutePreallocOnly(CopyOptions options, Logger logger)
+        private static int ExecutePreallocOnly(CopyOptions options, Logger logger, UserCancel cancel)
         {
             if (options.NoPrealloc)
             {
@@ -104,7 +150,16 @@ namespace ParallelCopy.Core
                 return 3;
             }
 
-            string destPath = Path.GetFullPath(options.Dest);
+            string destPath;
+            try
+            {
+                destPath = Path.GetFullPath(options.Dest);
+            }
+            catch (Exception ex) when (IsPathException(ex))
+            {
+                WriteError("Invalid destination path: " + ex.Message, logger, options.Quiet);
+                return 3;
+            }
             var destDir = Path.GetDirectoryName(destPath);
             if (!string.IsNullOrEmpty(destDir) && !Directory.Exists(destDir))
             {
@@ -138,9 +193,20 @@ namespace ParallelCopy.Core
                 Console.WriteLine("Size:  " + FormatBytes(options.Size));
             }
 
+            options.PhaseHook?.Invoke("allocate");
+            if (cancel.Requested)
+                return Cancelled("before pre-allocation", logger, options.Quiet);
+
             try
             {
-                FileAllocator.Allocate(destPath, options.Size, logger, options.Verbose, options.RequireSvd);
+                FileAllocator.Allocate(destPath, options.Size, logger, options.Verbose, options.RequireSvd, cancel.Cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                // A half zero-filled file at full size would pass the size check
+                // of the --no-prealloc copy that follows. It goes.
+                TryDelete(destPath);
+                return Cancelled("during pre-allocation, destination removed", logger, options.Quiet);
             }
             catch (ValidDataUnavailableException ex)
             {
@@ -160,10 +226,18 @@ namespace ParallelCopy.Core
                 return 1;
             }
 
+            // SetFileValidData is instant and has no cancel point; a Ctrl+C that
+            // arrived during it is honoured here.
+            if (cancel.Requested)
+            {
+                TryDelete(destPath);
+                return Cancelled("after pre-allocation, destination removed", logger, options.Quiet);
+            }
+
             return 0;
         }
 
-        private static int ExecuteCore(CopyOptions options, Logger logger)
+        private static int ExecuteCore(CopyOptions options, Logger logger, UserCancel cancel)
         {
             // ---- Phase 0: prealloc-only ----
             // Deliberately ahead of every source check. This mode runs on the
@@ -171,7 +245,7 @@ namespace ParallelCopy.Core
             // all - touching options.Source here would fail on exactly the host
             // where this has to work.
             if (options.PreallocOnly)
-                return ExecutePreallocOnly(options, logger);
+                return ExecutePreallocOnly(options, logger, cancel);
 
             // ---- Phase 1: Validate ----
             // --delete-on-error would remove a destination this process did not
@@ -198,8 +272,17 @@ namespace ParallelCopy.Core
                 return 3;
             }
 
-            string sourcePath = Path.GetFullPath(options.Source);
-            string destPath = Path.GetFullPath(options.Dest);
+            string sourcePath, destPath;
+            try
+            {
+                sourcePath = Path.GetFullPath(options.Source);
+                destPath = Path.GetFullPath(options.Dest);
+            }
+            catch (Exception ex) when (IsPathException(ex))
+            {
+                WriteError("Invalid source or destination path: " + ex.Message, logger, options.Quiet);
+                return 3;
+            }
 
             if (!File.Exists(sourcePath))
             {
@@ -237,7 +320,7 @@ namespace ParallelCopy.Core
                 WriteError("For SQL Server databases, stop the instance or detach the database first.", logger, options.Quiet);
                 return 3;
             }
-            catch (IOException ex)
+            catch (Exception ex) when (IsPathException(ex))
             {
                 WriteError("Cannot open source file: " + ex.Message, logger, options.Quiet);
                 return 3;
@@ -313,7 +396,8 @@ namespace ParallelCopy.Core
                     WriteError("Destination file not found for verify-only: " + destPath, logger, options.Quiet);
                     return 3;
                 }
-                return RunVerify(sourcePath, destPath, fileSize, logger, options.Quiet, options.Verbose);
+                options.PhaseHook?.Invoke("verify");
+                return RunVerify(sourcePath, destPath, fileSize, logger, options.Quiet, options.Verbose, cancel.Cts.Token);
             }
 
             if (File.Exists(destPath) && !options.Force)
@@ -391,11 +475,19 @@ namespace ParallelCopy.Core
                 checkpointMgr.Delete();
 
                 if (options.Verify)
-                    return RunVerify(sourcePath, destPath, fileSize, logger, options.Quiet, options.Verbose);
+                {
+                    options.PhaseHook?.Invoke("verify");
+                    return RunVerify(sourcePath, destPath, fileSize, logger, options.Quiet, options.Verbose, cancel.Cts.Token);
+                }
                 return 0;
             }
 
+            options.PhaseHook?.Invoke("allocate");
+            if (cancel.Requested)
+                return Cancelled("before pre-allocation", logger, options.Quiet);
+
             // ---- Phase 4: Allocate ----
+            bool allocatedThisRun = false;
             // --no-prealloc: the receiving side already created the file at its
             // final size. Allocating here would truncate and, over SMB where
             // SetFileValidData is unavailable, write the whole size as zeros
@@ -423,7 +515,14 @@ namespace ParallelCopy.Core
                 if (!options.Quiet) Console.WriteLine("Pre-allocating destination file...");
                 try
                 {
-                    FileAllocator.Allocate(destPath, fileSize, logger, options.Verbose, options.RequireSvd);
+                    FileAllocator.Allocate(destPath, fileSize, logger, options.Verbose, options.RequireSvd, cancel.Cts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    // This run created the file (FileMode.Create); half zero-filled
+                    // it holds nothing worth keeping.
+                    TryDelete(destPath);
+                    return Cancelled("during pre-allocation, destination removed", logger, options.Quiet);
                 }
                 catch (ValidDataUnavailableException ex)
                 {
@@ -436,6 +535,7 @@ namespace ParallelCopy.Core
                     WriteError("Pre-allocation failed: " + ex.Message, logger, options.Quiet);
                     return 1;
                 }
+                allocatedThisRun = true;
             }
             else
             {
@@ -445,7 +545,13 @@ namespace ParallelCopy.Core
                     WriteWarning("Dest file size mismatch for resume, re-allocating.", logger, options.Quiet);
                     try
                     {
-                        FileAllocator.Allocate(destPath, fileSize, logger, options.Verbose, options.RequireSvd);
+                        FileAllocator.Allocate(destPath, fileSize, logger, options.Verbose, options.RequireSvd, cancel.Cts.Token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        TryDelete(destPath);
+                        checkpointMgr.Delete();
+                        return Cancelled("during pre-allocation, destination removed", logger, options.Quiet);
                     }
                     catch (ValidDataUnavailableException ex)
                     {
@@ -458,6 +564,7 @@ namespace ParallelCopy.Core
                         WriteError("Pre-allocation failed: " + ex.Message, logger, options.Quiet);
                         return 1;
                     }
+                    allocatedThisRun = true;
                     // Reset - need to redo all chunks since we recreated the file
                     completedChunks.Clear();
                     pendingChunks = chunks;
@@ -473,40 +580,27 @@ namespace ParallelCopy.Core
             // 1 held by the writer during dst.Write), not 3.
             BufferPool.Configure(bufferSize, pendingChunks.Length * 4);
 
-            if (!options.Quiet) Console.WriteLine("Copying...");
-            var cts = new CancellationTokenSource();
-            int cancelKeyPresses = 0;
-            Console.CancelKeyPress += (sender, e) =>
+            options.PhaseHook?.Invoke("copy");
+            // SetFileValidData has no cancel point. A Ctrl+C during it, or
+            // before the first worker starts, is honoured here: a file this run
+            // allocated holds only stale disk data, so it goes. A destination
+            // that already held data (resume, --no-prealloc) is kept.
+            if (cancel.Requested)
             {
-                // Ctrl+Break stays a hard kill switch. A worker's reader thread can
-                // be stuck in a hung (not reset) SMB read with no way to observe
-                // cancellation - see CopyChunkPipeline.ReleaseReader - so a graceful
-                // cancel can itself take up to the reader-join timeout per chunk.
-                // On .NET Framework, e.Cancel = true also suppresses process
-                // termination for Ctrl+Break unless explicitly excluded here, which
-                // would otherwise leave the operator with no way to actually end
-                // the process short of closing the window or an external kill.
-                if (e.SpecialKey == ConsoleSpecialKey.ControlBreak)
+                if (allocatedThisRun)
                 {
-                    logger?.Log("Ctrl+Break received, terminating immediately.");
-                    e.Cancel = false;
-                    return;
+                    TryDelete(destPath);
+                    checkpointMgr.Delete();
+                    return Cancelled("before the copy started, destination removed", logger, options.Quiet);
                 }
+                return Cancelled("before the copy started", logger, options.Quiet);
+            }
 
-                cancelKeyPresses++;
-                if (cancelKeyPresses >= 2)
-                {
-                    if (!options.Quiet) Console.WriteLine("\nSecond Ctrl+C, terminating immediately.");
-                    logger?.Log("Second Ctrl+C received, terminating immediately.");
-                    e.Cancel = false;
-                    return;
-                }
-
-                e.Cancel = true;
-                if (!options.Quiet) Console.WriteLine("\nCancelling... waiting for workers to finish current buffer. Ctrl+C again or Ctrl+Break to force.");
-                logger?.Log("Ctrl+C received, cancelling.");
-                cts.Cancel();
-            };
+            if (!options.Quiet) Console.WriteLine("Copying...");
+            // Shared with the workers; a worker that fails for good cancels it
+            // too, so the exit code below goes by cancel.Requested, not by the
+            // token.
+            var cts = cancel.Cts;
 
             var tracker = new ProgressTracker(chunks.Length, fileSize);
             // Pre-populate tracker with already-completed chunk bytes
@@ -561,8 +655,10 @@ namespace ParallelCopy.Core
                 reporter.FinalRender();
             }
 
-            // Check results
-            bool cancelled = cts.IsCancellationRequested;
+            // Check results. Only a user cancel is exit 6: a chunk that fails for
+            // good also cancels cts (CopyWorker) to stop the other workers, and
+            // that is a copy error, exit 1 - where --delete-on-error applies.
+            bool cancelled = cancel.Requested;
 
             // Read the snapshot to see total bytes
             var finalSnap = tracker.GetSnapshot();
@@ -577,9 +673,13 @@ namespace ParallelCopy.Core
             bool anyChunkFailed = results.Any(r => r == null || !r.Success);
             if (anyChunkFailed)
             {
-                string firstError = results.Where(r => r == null || !r.Success)
+                // The chunk that failed for good, not one of the others it
+                // cancelled ("Cancelled.").
+                var failed = results.Where(r => r == null || !r.Success)
                     .Select(r => r?.ErrorMessage ?? "worker task did not complete")
-                    .FirstOrDefault();
+                    .ToList();
+                string firstError = failed.FirstOrDefault(m => !m.StartsWith("Cancelled", StringComparison.Ordinal))
+                                    ?? failed.FirstOrDefault();
 
                 if (cancelled)
                 {
@@ -587,6 +687,12 @@ namespace ParallelCopy.Core
                         Console.WriteLine("CANCELLED after " + finalSnap.ElapsedSeconds.ToString("F1") + "s. Copied " +
                                           FormatBytes(finalSnap.TotalBytes) + " at " + finalSnap.MBps.ToString("F0") + " MB/s avg.");
                     logger?.Log("Cancelled.");
+                    // A chunk can fail for good while the Ctrl+C is in flight;
+                    // the user cancel wins the exit code, but the failure is
+                    // still worth seeing.
+                    bool realFailure = failed.Any(m => !m.StartsWith("Cancelled", StringComparison.Ordinal));
+                    if (realFailure)
+                        WriteWarning("A chunk had also failed: " + firstError, logger, options.Quiet);
                     return 6;
                 }
 
@@ -629,7 +735,12 @@ namespace ParallelCopy.Core
             // ---- Phase 7: Verify ----
             if (options.Verify)
             {
-                int verifyResult = RunVerify(sourcePath, destPath, fileSize, logger, options.Quiet, options.Verbose);
+                options.PhaseHook?.Invoke("verify");
+                int verifyResult = RunVerify(sourcePath, destPath, fileSize, logger, options.Quiet, options.Verbose, cancel.Cts.Token);
+                // Exit 6 keeps the destination: the copy itself completed, only
+                // the check was interrupted, and --verify-only can repeat it.
+                if (verifyResult == 6)
+                    return 6;
                 if (verifyResult != 0)
                 {
                     if (options.DeleteOnError) TryDelete(destPath);
@@ -661,8 +772,11 @@ namespace ParallelCopy.Core
             catch { return false; }
         }
 
-        private static int RunVerify(string sourcePath, string destPath, long fileSize, Logger logger, bool quiet, bool verbose)
+        private static int RunVerify(string sourcePath, string destPath, long fileSize, Logger logger, bool quiet, bool verbose, CancellationToken ct)
         {
+            if (ct.IsCancellationRequested)
+                return Cancelled("before verification", logger, quiet);
+
             if (!quiet) Console.WriteLine("Verifying SHA256... (reads both files single-threaded, may take longer than parallel copy)");
             logger?.Log("Starting SHA256 verification.");
 
@@ -679,9 +793,18 @@ namespace ParallelCopy.Core
             var tracker = new ProgressTracker(2, fileSize * 2);
             using (var reporter = new ConsoleReporter(tracker, verifyChunks, quiet, verbose))
             {
-                var srcTask = Task.Run(() => { sourceHash = HashFile(sourcePath, fileSize, tracker, 0); });
-                var dstTask = Task.Run(() => { destHash = HashFile(destPath, fileSize, tracker, 1); });
-                Task.WaitAll(srcTask, dstTask);
+                var srcTask = Task.Run(() => { sourceHash = HashFile(sourcePath, fileSize, tracker, 0, ct); });
+                var dstTask = Task.Run(() => { destHash = HashFile(destPath, fileSize, tracker, 1, ct); });
+                try
+                {
+                    Task.WaitAll(srcTask, dstTask);
+                }
+                catch (AggregateException ex) when (ex.Flatten().InnerExceptions.All(e => e is OperationCanceledException))
+                {
+                    tracker.Stop();
+                    reporter.FinalRender();
+                    return Cancelled("during verification", logger, quiet);
+                }
                 reporter.FinalRender();
             }
             verifySw.Stop();
@@ -706,7 +829,7 @@ namespace ParallelCopy.Core
             return 0;
         }
 
-        private static string HashFile(string path, long fileSize, ProgressTracker tracker, int chunkIndex)
+        private static string HashFile(string path, long fileSize, ProgressTracker tracker, int chunkIndex, CancellationToken ct)
         {
             using (var sha = SHA256.Create())
             using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
@@ -716,6 +839,7 @@ namespace ParallelCopy.Core
                 int bytesRead;
                 while ((bytesRead = fs.Read(buffer, 0, buffer.Length)) > 0)
                 {
+                    ct.ThrowIfCancellationRequested();
                     sha.TransformBlock(buffer, 0, bytesRead, null, 0);
                     tracker.ReportBytes(chunkIndex, bytesRead);
                 }

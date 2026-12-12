@@ -84,7 +84,7 @@ ParallelCopy.exe --source D:\backups\db.mdf --dest E:\restore\db.mdf --quiet
 | `--retries` | 3 | Retry attempts per chunk (0-100) |
 | `--force` | false | Overwrite destination if exists |
 | `--noresume` | false | Ignore checkpoint, start fresh |
-| `--delete-on-error` | false | Delete the destination after a size or hash mismatch of a copy run or an incomplete copy. Not applied when a chunk fails, on Ctrl+C (exit 6), when pre-allocation fails, or when the checkpoint already marked every chunk as done |
+| `--delete-on-error` | false | Delete the destination after a failed chunk, another incomplete copy, or a size or hash mismatch of a copy run. Not applied on Ctrl+C (exit 6), when pre-allocation fails, or when the checkpoint already marked every chunk as done |
 | `--dry-run` | false | Validate + show chunk plan only |
 | `--verify` | false | SHA256 verify after copy |
 | `--verify-only` | false | SHA256 verify without copying |
@@ -114,12 +114,12 @@ A resume or `--force` overwrite needs free space of at least the source size in 
 | Code | Meaning |
 |------|---------|
 | 0 | Success |
-| 1 | Copy incomplete, allocation failed, an unexpected error (for example the `--log` file cannot be created), or the command line could not be parsed (unknown option, non-numeric value) |
+| 1 | A chunk failed after all retries or the copy is otherwise incomplete, pre-allocation failed, or an unexpected error |
 | 2 | Size or SHA256 mismatch (file corrupt) |
-| 3 | Invalid parameters (out of range, missing `--source` or `--dest`) / source not found |
+| 3 | Invalid command line (unknown option, non-numeric or out-of-range value, missing `--source` or `--dest`), invalid path, source not found or access denied, source and destination are the same file, or the `--log` file cannot be opened |
 | 4 | Dest exists (without `--force`) |
 | 5 | Not enough disk space |
-| 6 | Cancelled by Ctrl+C during the copy phase, or a chunk failed after all retries. Ctrl+C at other times, a second Ctrl+C or Ctrl+Break can end the process with exit code -1073741510 (0xC000013A) |
+| 6 | Cancelled by Ctrl+C. If this run pre-allocated the destination (new, or overwritten with `--force`) and Ctrl+C comes before the copy has written to it, the destination is removed. A destination that already held data (`--no-prealloc`) is kept, and so is one cancelled during `--verify` after the copy; `--verify-only` can repeat the check. Ctrl+C after the work is done still exits 0. A second Ctrl+C or Ctrl+Break, or Ctrl+C before the run starts, kills the process (exit code -1073741510, 0xC000013A) |
 | 7 | `--no-prealloc`: destination missing or of the wrong size |
 | 8 | `--require-svd`: `SetFileValidData` did not take effect; the destination was removed |
 

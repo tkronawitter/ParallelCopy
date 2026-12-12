@@ -22,10 +22,10 @@ Instant pre-allocation needs an account that holds `SeManageVolumePrivilege`. Us
 After a successful `SetFileValidData`, the parts of the destination that have not been written yet can contain old data from the disk, including data from deleted files. Anyone who can read the destination file can read it. This applies:
 
 - while the copy runs
-- after Ctrl+C, a failed chunk or a killed process, because the destination is kept
+- after Ctrl+C during the copy, a failed chunk without `--delete-on-error` or a killed process, because the destination is kept
 - after `--prealloc-only`, until a `--no-prealloc` copy has finished
 
-There is currently no option to turn `SetFileValidData` off. `--delete-on-error` does not cover every failure: after a cancel or a failed chunk the file stays. Delete an unfinished destination yourself if you will not complete the copy.
+There is currently no option to turn `SetFileValidData` off. `--delete-on-error` does not cover every case: after a cancel during the copy the file stays. Delete an unfinished destination yourself if you will not complete the copy.
 
 ## Checkpoint file
 
