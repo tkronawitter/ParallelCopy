@@ -15,8 +15,10 @@ namespace ParallelCopy
         private static readonly Option<int> ThreadsOpt = new Option<int>("--threads", () => 8, "Parallel streams");
         private static readonly Option<int> BufferMbOpt = new Option<int>("--buffer-mb", () => 16, "Buffer per stream in MB");
         private static readonly Option<int> RetriesOpt = new Option<int>("--retries", () => 3, "Retry attempts per chunk");
-        private static readonly Option<bool> ForceOpt = new Option<bool>("--force", () => false, "Overwrite destination if exists");
-        private static readonly Option<bool> NoresumeOpt = new Option<bool>("--noresume", () => false, "Ignore checkpoint, start fresh");
+        private static readonly Option<bool> ForceOpt = new Option<bool>("--force", () => false, "Overwrite an existing destination and start over; removes any checkpoint");
+        private static readonly Option<bool> ResumeOpt = new Option<bool>("--resume", () => false, "Continue an interrupted copy from its checkpoint. Exit 9 if the checkpoint is missing or does not match, or the destination is missing or of the wrong size");
+        // --noresume is the name up to 1.1.x; kept as an alias for existing scripts.
+        private static readonly Option<bool> NoCheckpointOpt = new Option<bool>(new[] { "--no-checkpoint", "--noresume" }, () => false, "Write no checkpoint (a later --resume is then not possible)");
         private static readonly Option<bool> DeleteOnErrorOpt = new Option<bool>("--delete-on-error", () => false, "Delete dest on abort");
         private static readonly Option<bool> DryRunOpt = new Option<bool>("--dry-run", () => false, "Validate + show plan, don't copy");
         private static readonly Option<bool> VerifyOpt = new Option<bool>("--verify", () => false, "SHA256 verify after copy (reads both files single-threaded, may take longer than copy)");
@@ -46,7 +48,7 @@ namespace ParallelCopy
             var rootCmd = new RootCommand("ParallelCopy v" + Version + " - parallel byte-range file copy")
             {
                 SourceOpt, DestOpt, ThreadsOpt, BufferMbOpt, RetriesOpt,
-                ForceOpt, NoresumeOpt, DeleteOnErrorOpt, DryRunOpt,
+                ForceOpt, ResumeOpt, NoCheckpointOpt, DeleteOnErrorOpt, DryRunOpt,
                 VerifyOpt, VerifyOnlyOpt, LogOpt, QuietOpt, VerboseOpt,
                 OverlappedOpt, NoPreallocOpt, PreallocOnlyOpt, SizeOpt, RequireSvdOpt
             };
@@ -82,7 +84,8 @@ namespace ParallelCopy
                     BufferMb = r.GetValueForOption(BufferMbOpt),
                     Retries = r.GetValueForOption(RetriesOpt),
                     Force = r.GetValueForOption(ForceOpt),
-                    NoResume = r.GetValueForOption(NoresumeOpt),
+                    Resume = r.GetValueForOption(ResumeOpt),
+                    NoCheckpoint = r.GetValueForOption(NoCheckpointOpt),
                     DeleteOnError = r.GetValueForOption(DeleteOnErrorOpt),
                     DryRun = r.GetValueForOption(DryRunOpt),
                     Verify = r.GetValueForOption(VerifyOpt),

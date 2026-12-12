@@ -19,7 +19,10 @@ namespace ParallelCopy.Core
 
     internal static class ChunkPlanner
     {
-        public static ChunkDefinition[] Plan(long fileSize, int threadCount, int alignment = 4096)
+        /// <summary>NTFS cluster and NetApp WAFL block size. Recorded in the checkpoint.</summary>
+        public const int DefaultAlignment = 4096;
+
+        public static ChunkDefinition[] Plan(long fileSize, int threadCount, int alignment = DefaultAlignment)
         {
             if (fileSize <= 0)
                 throw new ArgumentException("File size must be greater than zero.", nameof(fileSize));

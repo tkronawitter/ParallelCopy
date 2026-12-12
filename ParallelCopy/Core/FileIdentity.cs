@@ -138,6 +138,20 @@ namespace ParallelCopy.Core
             return SameFileVerdict.Different;
         }
 
+        /// <summary>
+        /// Volume serial and file ID as one string for the checkpoint; null when
+        /// the file system reports no ID. The two ID kinds carry a prefix, so a
+        /// 128-bit ID never equals a 64-bit one by accident.
+        /// </summary>
+        public string ToPersistentId()
+        {
+            if (FileId128 != null)
+                return "128:" + IdInfoVolumeSerial.ToString("X16") + ":" + BitConverter.ToString(FileId128).Replace("-", "");
+            if (FileIndex64 != 0)
+                return "64:" + VolumeSerial64.ToString("X8") + ":" + FileIndex64.ToString("X16");
+            return null;
+        }
+
         public override string ToString()
         {
             if (FileId128 != null)

@@ -457,7 +457,7 @@ namespace ParallelCopy.Tests
         }
 
         [Fact]
-        public void Execute_Verbose_Resume_ReturnsZero()
+        public void Execute_Verbose_ForceOverwrite_ReturnsZero()
         {
             // Simulate partial copy then resume with verbose
             var data = CreateTestFile("src.bin", 256 * 1024);
@@ -620,7 +620,7 @@ namespace ParallelCopy.Tests
                 Threads = 2,
                 BufferMb = 1,
                 NoPrealloc = true,
-                NoResume = true,
+                NoCheckpoint = true,
                 Force = true,
                 Quiet = true
             });
@@ -736,7 +736,7 @@ namespace ParallelCopy.Tests
         }
 
         [Fact]
-        public void Execute_NoResume_WritesNoCheckpoint()
+        public void Execute_NoCheckpoint_WritesNoCheckpoint()
         {
             // The checkpoint is dead weight under --noresume, and in a push copy
             // it lands over SMB in the data directory of the target database.
@@ -749,7 +749,7 @@ namespace ParallelCopy.Tests
                 Dest = Path.Combine(_testDir, "dst.bin"),
                 Threads = 4,
                 BufferMb = 1,
-                NoResume = true,
+                NoCheckpoint = true,
                 LogPath = log,
                 Quiet = true
             });
@@ -761,7 +761,7 @@ namespace ParallelCopy.Tests
         }
 
         [Fact]
-        public void Execute_WithResume_WritesCheckpoint()
+        public void Execute_WithCheckpointing_WritesCheckpoint()
         {
             // Counterpart to the test above: the guard must not disable the
             // checkpoint for runs that can actually use it.

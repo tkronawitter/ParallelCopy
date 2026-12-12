@@ -22,21 +22,26 @@ Instant pre-allocation needs an account that holds `SeManageVolumePrivilege`. Us
 After a successful `SetFileValidData`, the parts of the destination that have not been written yet can contain old data from the disk, including data from deleted files. Anyone who can read the destination file can read it. This applies:
 
 - while the copy runs
-- after Ctrl+C during the copy, a failed chunk without `--delete-on-error` or a killed process, because the destination is kept
+- after Ctrl+C during the copy, a failed chunk without `--delete-on-error` or a killed process, because the destination is kept until you finish the copy with `--resume` (only possible if a checkpoint was written), overwrite it or delete it
 - after `--prealloc-only`, until a `--no-prealloc` copy has finished
 
 There is currently no option to turn `SetFileValidData` off. `--delete-on-error` does not cover every case: after a cancel during the copy the file stays. Delete an unfinished destination yourself if you will not complete the copy.
 
 ## Checkpoint file
 
-An unfinished copy can leave `<dest>.parallelcopy.checkpoint` next to the destination. On the next run it is accepted if the file size and chunk count match. Nothing inside it identifies the source, the destination or their content, and it is not signed.
+An unfinished copy can leave `<dest>.parallelcopy.checkpoint` next to the destination. Only `--resume` reads it. It is bound to the source path, size and last-write time, the destination path and file ID, and the chunk plan. This catches accidental reuse: a changed source, other arguments, a recreated destination.
 
-A stale or planted checkpoint can therefore:
+It is not signed and does not identify any content. Someone who can write to the destination directory and read the metadata of the source can forge one. `--resume` then skips the listed chunks, which keep whatever the destination holds, and without `--verify` it can report success (exit code 0) after only a size check, without copying anything. Keep the destination directory operator-only.
 
-- make the tool skip chunks, which keep whatever the destination already holds
-- make the tool report success (exit code 0) without copying anything, even if the destination does not exist, when it lists every chunk
+`--resume` without `--verify` trusts the checkpoint. That includes a checkpoint left in place after `--verify-only` reported a mismatch, because `--verify-only` never changes it. Use `--resume --verify`.
 
-Use `--noresume` to ignore and remove an existing checkpoint. Use `--verify` to compare SHA256 hashes of source and destination.
+A checkpoint that is a link or other reparse point is not read (`--resume` exits 9). A run without `--resume` deletes the link itself, never its target. A link that appears during the copy is not written through: the copy continues without a checkpoint and warns. Hard links are not detected.
+
+Limits of the destination check:
+
+- A re-allocation in place keeps the file ID. The tool removes the checkpoint before every allocation of its own, but it does not detect a re-allocation by another program.
+- Without a file ID, the creation time of the destination decides.
+- Some SMB server setups and redirected paths do not keep a stable file ID. A legitimate `--resume` then stops with exit code 9; start over with `--force`.
 
 ## Paths, links and reparse points
 
@@ -46,4 +51,4 @@ Some file systems return no file ID, for example some SMB servers that do not ru
 
 If the destination exists but cannot be opened to read its file identity (for example access denied), the tool refuses to overwrite it: with `--force` it stops with exit code 3. Without `--force` it goes on, logs the failure and compares the paths only; with `--verbose` it also warns.
 
-Apart from that check, the tool does not look for reparse points or hard links. It opens the source and destination by path, again for each chunk and retry, and writes the checkpoint and log files by name.
+Apart from that check, the tool does not look for reparse points or hard links. It opens the source and destination by path, again for each chunk and retry, and writes the log file by name. The checkpoint is handled as described [above](#checkpoint-file).
