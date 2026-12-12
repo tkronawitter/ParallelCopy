@@ -1,5 +1,7 @@
 # ParallelCopy
 
+[![CI](https://github.com/tkronawitter/ParallelCopy/actions/workflows/ci.yml/badge.svg)](https://github.com/tkronawitter/ParallelCopy/actions/workflows/ci.yml)
+
 Copies single large files at maximum throughput by splitting them into parallel byte-range streams. Built for Windows Server environments with iSCSI/SAN and NFS datastores.
 
 **Proof of concept: 3.9x speedup** with 4 threads (539 MiB/s vs 138 MiB/s for `Copy-Item`, 25 GiB file). See [POC_RESULTS.md](POC_RESULTS.md).
@@ -14,7 +16,7 @@ Why the tool exists and how it compares to other tools: [docs/RATIONALE.md](docs
 
 ## Install
 
-The releases are not code signed yet. Check the download before you run it.
+The releases are not code signed yet, see [Code signing policy](#code-signing-policy). Check the download before you run it.
 
 1. Download `ParallelCopy-<version>.zip` and `SHA256SUMS` from the [releases page](https://github.com/tkronawitter/ParallelCopy/releases).
 2. Compare the hash of the zip with the line in `SHA256SUMS`:
@@ -225,6 +227,23 @@ dotnet build ParallelCopy.sln -c ReleaseDeploy   # Release folder (exe + DLLs)
 ```
 
 Output: `ParallelCopy\bin\ReleaseDeploy\net48\`. The `Release` configuration packs the DLLs into a single exe; it is not published yet.
+
+## Code signing policy
+
+Releases are **not code signed** yet. Windows SmartScreen may warn about the download, and Smart App Control may block the exe. Until signing is in place, check a download with `SHA256SUMS` and the build attestation, see [Install](#install).
+
+Signing through the SignPath Foundation is planned; the application has not been approved yet. Once it is, signed releases carry this attribution:
+
+> Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org)
+
+Team roles:
+
+- Committers and reviewers: [tkronawitter](https://github.com/tkronawitter)
+- Approvers: [tkronawitter](https://github.com/tkronawitter)
+
+Release files are built from this repository by the GitHub Actions workflow [`release.yml`](.github/workflows/release.yml) and published only after manual approval.
+
+Privacy: This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
 
 ## License
 
