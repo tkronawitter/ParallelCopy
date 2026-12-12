@@ -36,8 +36,8 @@ jobs:
           # Nothing in CI pushes, so the token is not left in the checkout
           persist-credentials: false
 
-      # The SDK pinned in global.json (8.0.x): under the .NET 10 SDK the net48 test host crashes
-      # in every test class that loads System.Buffers.
+      # The SDK pinned in global.json (10.0.x). Its net48 test host needs
+      # ParallelCopy.Tests/App.config; see there.
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: global.json
