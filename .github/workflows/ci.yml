@@ -1,0 +1,90 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  # No paths filter: the ruleset requires this check on every pull request to main, and a
+  # filtered-out pull request would never get it and could not merge.
+  pull_request:
+    branches: [main]
+  # Weekly run on main: restore audits the direct package references against the advisory
+  # database, so a new advisory for one of them fails a run even when no pull request comes
+  # along. Transitive packages are not audited (NuGetAuditMode defaults to direct for net48).
+  # Monday 04:41 UTC, off the top of
+  # the hour, where GitHub delays or drops scheduled runs under load.
+  schedule:
+    - cron: "41 4 * * 1"
+
+# Pull requests: one group per pull request, a new push cancels the old run. Push and schedule:
+# one group per event and commit, never cancelled.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    # Pinned image label, so a new default image does not change CI without a repo change.
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Nothing in CI pushes, so the token is not left in the checkout
+          persist-credentials: false
+
+      # The SDK pinned in global.json (8.0.x): under the .NET 10 SDK the net48 test host crashes
+      # in every test class that loads System.Buffers.
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: SDK in use
+        shell: pwsh
+        run: dotnet --version
+
+      # The tests write their scratch files below C:\temp.
+      - name: Test scratch folder
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force -Path C:\temp | Out-Null
+
+      # Two configurations, two restores: Costura.Fody and Fody are referenced only outside
+      # ReleaseDeploy, so the asset files differ. -warnaserror: an audit warning (known
+      # vulnerability, NU1901-NU1904) or any other restore warning fails the restore.
+      - name: Restore (Release)
+        run: dotnet restore ParallelCopy.sln -p:Configuration=Release -warnaserror
+
+      # Release builds the Costura-packed exe. It is not shipped yet; CI builds it so the
+      # configuration does not rot.
+      - name: Build (Release, packed)
+        run: dotnet build ParallelCopy.sln -c Release --no-restore -warnaserror
+
+      - name: Test
+        run: >
+          dotnet test ParallelCopy.sln -c Release --no-build
+          --logger "trx;LogFileName=tests.trx"
+          --results-directory TestResults
+
+      # Tripwire: a framework, runner or SDK change can discover 0 tests and still pass. The floor
+      # sits a little below the current count (83); raise it when the count has grown well past
+      # it, lower it only together with the commit that removes tests.
+      - name: Test count
+        shell: pwsh
+        run: tools/check-test-count.ps1 -Trx TestResults/tests.trx -Minimum 80
+
+      - name: Restore (ReleaseDeploy)
+        run: dotnet restore ParallelCopy.sln -p:Configuration=ReleaseDeploy -warnaserror
+
+      # The unpacked build that the releases ship (exe + .config + DLLs).
+      - name: Build (ReleaseDeploy, shipped form)
+        run: dotnet build ParallelCopy.sln -c ReleaseDeploy --no-restore -warnaserror
+
+      - name: Upload test results
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results
+          path: TestResults
+          retention-days: 7
