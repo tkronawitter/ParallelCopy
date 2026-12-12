@@ -9,7 +9,7 @@ namespace ParallelCopy
     internal static class Program
     {
         // Keep in sync with <Version> in ParallelCopy.csproj.
-        private const string Version = "1.1.1";
+        private const string Version = "1.2.0";
         private static readonly Option<string> SourceOpt = new Option<string>("--source", "Source file path");
         private static readonly Option<string> DestOpt = new Option<string>("--dest", "Destination file path");
         private static readonly Option<int> ThreadsOpt = new Option<int>("--threads", () => 8, "Parallel streams");
