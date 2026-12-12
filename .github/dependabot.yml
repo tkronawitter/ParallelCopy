@@ -1,0 +1,47 @@
+# Weekly updates. Actions are pinned by commit SHA with the version as a comment; Dependabot moves
+# both. One pull request per ecosystem and week instead of one per package.
+# Cooldown: a version update waits until the release is a few days old, so a hijacked or broken
+# release is usually pulled before it reaches a pull request. It never delays security updates.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # default-days only: this ecosystem rejects the semver-*-days keys
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: nuget
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+      semver-major-days: 14
+    ignore:
+      # Held back and updated by hand. An ignore entry also suppresses security pull requests for
+      # these packages; the CI restore audit still reports advisories on them.
+      # System.CommandLine: API break between 2.0.0-beta4 and 2.0 GA
+      - dependency-name: "System.CommandLine"
+      # Costura.Fody / Fody: packing changes are tested separately
+      - dependency-name: "Costura.Fody"
+      - dependency-name: "Fody"
+    groups:
+      # Majors stay single pull requests: they can need code changes
+      nuget:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  # The .NET SDK pinned in /global.json. Majors ignored: the .NET 10 SDK test host crashes the
+  # net48 test run (see ci.yml); a major bump is a deliberate change.
+  - package-ecosystem: dotnet-sdk
+    directory: /
+    schedule:
+      interval: weekly
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
