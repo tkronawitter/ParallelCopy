@@ -1,0 +1,16 @@
+<Project>
+
+  <PropertyGroup>
+    <!-- Every restore writes or checks a lock file; CI restores with locked mode. -->
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+  </PropertyGroup>
+
+  <!-- CI builds (git checkout required): deterministic output with source paths mapped to /_/.
+       This holds for ReleaseDeploy, the shipped form. In the Costura-packed Release exe, Fody
+       writes the absolute obj path of the pdb back into the exe. Local builds keep real paths
+       for debugging. -->
+  <PropertyGroup Condition="'$(GITHUB_ACTIONS)' == 'true'">
+    <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
+  </PropertyGroup>
+
+</Project>

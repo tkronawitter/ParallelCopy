@@ -8,8 +8,16 @@
     <LangVersion>9.0</LangVersion>
     <!-- Keep in sync with Program.Version. -->
     <Version>1.1.1</Version>
+    <Product>ParallelCopy</Product>
+    <Copyright>Copyright (c) 2026 Thomas Kronawitter</Copyright>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <Configurations>Debug;Release;ReleaseDeploy</Configurations>
+  </PropertyGroup>
+
+  <!-- One lock file per package graph: Costura.Fody and Fody are referenced only outside
+       ReleaseDeploy, so ReleaseDeploy (the shipped form) gets its own lock file without them. -->
+  <PropertyGroup Condition="'$(Configuration)' == 'ReleaseDeploy'">
+    <NuGetLockFilePath>packages.ReleaseDeploy.lock.json</NuGetLockFilePath>
   </PropertyGroup>
 
   <!-- ReleaseDeploy: optimize like Release but skip Costura packing -->
@@ -24,6 +32,8 @@
     </AssemblyAttribute>
   </ItemGroup>
 
+  <!-- Configuration-dependent references must stay PrivateAssets="all": the test project has one
+       lock file for both CI restores, and a flowing reference here would break one of them. -->
   <ItemGroup Condition="'$(Configuration)' != 'ReleaseDeploy'">
     <PackageReference Include="Costura.Fody" Version="5.7.0" PrivateAssets="all" />
     <PackageReference Include="Fody" Version="6.8.0" PrivateAssets="all" />
