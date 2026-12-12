@@ -102,6 +102,7 @@ ParallelCopy.exe --source D:\backups\db.mdf --dest E:\restore\db.mdf --quiet
 | `--size` | 0 | Destination size in bytes, for `--prealloc-only` |
 | `--no-prealloc` | false | Write into a destination that already exists at exactly the source size |
 | `--require-svd` | false | Fail with exit 8 instead of falling back to the zero-fill pre-allocation when `SetFileValidData` does not take effect |
+| `--zero-fill` | false | Pre-allocate by writing zeros instead of using `SetFileValidData`, without requesting `SeManageVolumePrivilege`. The destination never holds old disk content; the cost is one extra write of the full size before the copy. Not with `--require-svd`, `--no-prealloc` or `--resume` (exit code 3) |
 
 The tool refuses a destination that is the source file under another name (exit code 3). On file systems without file IDs it compares resolved paths only, see [SECURITY.md](SECURITY.md#paths-links-and-reparse-points).
 
@@ -181,6 +182,11 @@ anyone notices. It fails on a missing `SeManageVolumePrivilege` (error 1314)
 and on compressed, encrypted or sparse destinations, so probe it per target
 directory rather than once per host.
 
+If old disk content must never be readable in the receiving directory, pre-allocate
+with `--zero-fill` instead of `--require-svd`. The zeros are written locally, so
+they do not cross the wire, but the pre-allocation takes as long as writing the
+whole file once.
+
 Under `--no-checkpoint` no checkpoint file is written at all. In a push copy the
 checkpoint would be created over SMB in the data directory of the destination
 database, once per completed chunk. Leave the option out if you want to be able
@@ -199,12 +205,12 @@ direction.
 - **Parallel byte-range copy** -- splits file into aligned chunks, copies concurrently
 - **Resume** -- `--resume` continues from a checkpoint bound to source and destination, see [Resume](#resume-an-interrupted-copy)
 - **Retry with backoff** -- transient I/O errors retry with exponential backoff (2^n seconds)
-- **Pre-allocation** -- `SetFileValidData` for instant allocation (admin), zero-fill fallback
+- **Pre-allocation** -- `SetFileValidData` for instant allocation (admin) with zero-fill fallback, or `--zero-fill` to always write zeros
 - **NFS-safe** -- `Flush(true)` after each chunk forces OS write-cache flush
 
 ## Security notes
 
-- Instant pre-allocation can expose old disk content in the destination file until every byte is written, for example after an aborted copy. Copy only into directories that only operators can write to.
+- Instant pre-allocation can expose old disk content in the destination file until every byte is written, for example after an aborted copy. Copy only into directories that only operators can write to, or use `--zero-fill`.
 - Antivirus or EDR heuristics may flag the tool. See [docs/antivirus-false-positives.md](docs/antivirus-false-positives.md).
 - Details and how to report a vulnerability: [SECURITY.md](SECURITY.md).
 

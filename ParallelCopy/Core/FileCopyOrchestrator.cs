@@ -82,6 +82,14 @@ namespace ParallelCopy.Core
         public bool RequireSvd { get; set; }
 
         /// <summary>
+        /// Pre-allocate by writing zeros instead of SetFileValidData, and never
+        /// request SeManageVolumePrivilege. Closes the window in which the
+        /// destination exposes old disk content, at the cost of writing the
+        /// full size once before the copy.
+        /// </summary>
+        public bool ZeroFill { get; set; }
+
+        /// <summary>
         /// Test hook: called with "allocate", "copy" and "verify" when that
         /// phase starts. Null in normal runs.
         /// </summary>
@@ -228,7 +236,7 @@ namespace ParallelCopy.Core
 
             try
             {
-                FileAllocator.Allocate(destPath, options.Size, logger, options.Verbose, options.RequireSvd, cancel.Cts.Token);
+                FileAllocator.Allocate(destPath, options.Size, logger, options.Verbose, options.RequireSvd, cancel.Cts.Token, options.ZeroFill, options.Quiet);
             }
             catch (OperationCanceledException)
             {
@@ -279,6 +287,22 @@ namespace ParallelCopy.Core
                 if (conflict != null)
                 {
                     WriteError("--resume and " + conflict + " are mutually exclusive.", logger, options.Quiet);
+                    return 3;
+                }
+            }
+
+            // --zero-fill decides how this run allocates. These options demand
+            // SetFileValidData or skip allocation by design, so the combination
+            // is a contradiction. (--verify-only and --dry-run also allocate
+            // nothing but are read-only checks; the flag is harmless there.)
+            if (options.ZeroFill)
+            {
+                string conflict = options.RequireSvd ? "--require-svd" :
+                                  options.NoPrealloc ? "--no-prealloc" :
+                                  options.Resume ? "--resume" : null;
+                if (conflict != null)
+                {
+                    WriteError("--zero-fill and " + conflict + " are mutually exclusive.", logger, options.Quiet);
                     return 3;
                 }
             }
@@ -609,7 +633,7 @@ namespace ParallelCopy.Core
                     if (!options.Quiet) Console.WriteLine("Pre-allocating destination file...");
                     try
                     {
-                        FileAllocator.Allocate(destPath, fileSize, logger, options.Verbose, options.RequireSvd, cancel.Cts.Token);
+                        FileAllocator.Allocate(destPath, fileSize, logger, options.Verbose, options.RequireSvd, cancel.Cts.Token, options.ZeroFill, options.Quiet);
                     }
                     catch (OperationCanceledException)
                     {

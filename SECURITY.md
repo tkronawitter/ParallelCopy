@@ -14,8 +14,8 @@ Instant pre-allocation needs an account that holds `SeManageVolumePrivilege`. Us
 
 ## Privileged operations
 
-- At startup the tool enables `SeManageVolumePrivilege` on its own process token. This works only if the account already holds the privilege. It stays enabled until the process exits.
-- Pre-allocation calls `SetFileValidData`. If that call fails, the tool writes zeros over the whole destination instead. With `--require-svd` it stops with exit code 8 and removes the destination.
+- The tool enables `SeManageVolumePrivilege` on its own process token only right before it calls `SetFileValidData`, that is, only in runs that pre-allocate without `--zero-fill`. This works only if the account already holds the privilege. It then stays enabled until the process exits. Runs with `--zero-fill`, `--no-prealloc`, `--resume`, `--verify-only` or `--dry-run` leave the token unchanged.
+- By default, pre-allocation calls `SetFileValidData`. If that call fails, the tool writes zeros over the whole destination instead. With `--require-svd` it stops with exit code 8 and removes the destination.
 
 ## Old disk content in the destination
 
@@ -25,7 +25,9 @@ After a successful `SetFileValidData`, the parts of the destination that have no
 - after Ctrl+C during the copy, a failed chunk without `--delete-on-error` or a killed process, because the destination is kept until you finish the copy with `--resume` (only possible if a checkpoint was written), overwrite it or delete it
 - after `--prealloc-only`, until a `--no-prealloc` copy has finished
 
-There is currently no option to turn `SetFileValidData` off. `--delete-on-error` does not cover every case: after a cancel during the copy the file stays. Delete an unfinished destination yourself if you will not complete the copy.
+`--zero-fill` removes this window: the tool writes zeros over the whole destination and never calls `SetFileValidData`, so parts not yet copied hold zeros during the copy, after an interruption and after `--prealloc-only`. Use it where others can read the destination directory or where old disk content is sensitive. It costs one extra write of the full size.
+
+`--delete-on-error` does not cover every case: after a cancel during the copy the file stays. Delete an unfinished destination yourself if you will not complete the copy.
 
 ## Checkpoint file
 
