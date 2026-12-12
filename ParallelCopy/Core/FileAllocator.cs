@@ -31,38 +31,60 @@ namespace ParallelCopy.Core
         /// for hours; throws OperationCanceledException. The caller deletes the
         /// half-filled file.
         /// </param>
+        /// <param name="zeroFill">
+        /// --zero-fill: never call SetFileValidData and never ask for
+        /// SeManageVolumePrivilege; write zeros over the whole size instead. The
+        /// destination then never exposes old disk content, at the cost of
+        /// writing the full size once.
+        /// </param>
+        /// <param name="quiet">Suppress every console line (--quiet); the log is unaffected.</param>
         public static void Allocate(string path, long size, Logger logger, bool verbose = false, bool requireSvd = false,
-                                    CancellationToken ct = default)
+                                    CancellationToken ct = default, bool zeroFill = false, bool quiet = false)
         {
-            bool privOk = NativeMethods.EnableVolumeManagePrivilege();
+            if (zeroFill && requireSvd)
+                throw new ArgumentException("zeroFill and requireSvd are mutually exclusive.");
 
             using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None))
             {
                 fs.SetLength(size);
 
-                NativeMethods.SetLastError(0);
-                bool svdOk = NativeMethods.SetFileValidData(fs.SafeFileHandle, size);
-                int svdErr = svdOk ? 0 : Marshal.GetLastWin32Error();
-                fs.Flush();
-                logger?.Log("SetFileValidData: priv=" + privOk + " svd=" + svdOk + (svdOk ? "" : " err=" + svdErr));
-                if (verbose)
-                    Console.WriteLine("  SetFileValidData: priv=" + privOk + " svd=" + svdOk + (svdOk ? "" : " err=" + svdErr));
-
-                if (svdOk)
+                bool svdOk = false;
+                if (zeroFill)
                 {
-                    Console.WriteLine("Pre-allocation done (instant).");
-                    logger?.Log("Pre-allocation done (instant).");
-                }
-                else if (requireSvd)
-                {
-                    logger?.LogError("SetFileValidData required but unavailable (priv=" + privOk + " err=" + svdErr + "). Zero-fill fallback not run.");
-                    throw new ValidDataUnavailableException(
-                        "SetFileValidData did not take effect (priv=" + privOk + ", err=" + svdErr + ").");
+                    logger?.Log("Pre-allocation: zero-fill (--zero-fill), SetFileValidData not used.");
+                    if (verbose && !quiet)
+                        Console.WriteLine("  Pre-allocation: zero-fill (--zero-fill), SetFileValidData not used.");
                 }
                 else
                 {
-                    Console.WriteLine("Writing zeros to pre-fill destination...");
-                    logger?.Log("Falling back to zero-fill pre-allocation.");
+                    // Requested here, right before the only call that needs it,
+                    // so a --zero-fill run or a failed open never adjusts the token.
+                    bool privOk = NativeMethods.EnableVolumeManagePrivilege();
+                    NativeMethods.SetLastError(0);
+                    svdOk = NativeMethods.SetFileValidData(fs.SafeFileHandle, size);
+                    int svdErr = svdOk ? 0 : Marshal.GetLastWin32Error();
+                    fs.Flush();
+                    logger?.Log("SetFileValidData: priv=" + privOk + " svd=" + svdOk + (svdOk ? "" : " err=" + svdErr));
+                    if (verbose && !quiet)
+                        Console.WriteLine("  SetFileValidData: priv=" + privOk + " svd=" + svdOk + (svdOk ? "" : " err=" + svdErr));
+
+                    if (!svdOk && requireSvd)
+                    {
+                        logger?.LogError("SetFileValidData required but unavailable (priv=" + privOk + " err=" + svdErr + "). Zero-fill fallback not run.");
+                        throw new ValidDataUnavailableException(
+                            "SetFileValidData did not take effect (priv=" + privOk + ", err=" + svdErr + ").");
+                    }
+                }
+
+                if (svdOk)
+                {
+                    if (!quiet) Console.WriteLine("Pre-allocation done (instant).");
+                    logger?.Log("Pre-allocation done (instant).");
+                }
+                else
+                {
+                    if (!quiet) Console.WriteLine("Writing zeros to pre-fill destination...");
+                    logger?.Log(zeroFill ? "Zero-fill pre-allocation." : "Falling back to zero-fill pre-allocation.");
                     var zeroBuf = new byte[16 * 1024 * 1024];
                     long remaining = size;
                     var preSw = Stopwatch.StartNew();
@@ -73,7 +95,7 @@ namespace ParallelCopy.Core
                         fs.Write(zeroBuf, 0, toWrite);
                         remaining -= toWrite;
 
-                        if (verbose && preSw.ElapsedMilliseconds > 2000)
+                        if (verbose && !quiet && preSw.ElapsedMilliseconds > 2000)
                         {
                             double pct = (size - remaining) * 100.0 / size;
                             double mbps = (size - remaining) / preSw.Elapsed.TotalSeconds / 1048576.0;
@@ -81,9 +103,9 @@ namespace ParallelCopy.Core
                             preSw.Restart();
                         }
                     }
-                    if (verbose)
+                    if (verbose && !quiet)
                         Console.Write("\r".PadRight(50) + "\r");
-                    Console.WriteLine("Pre-fill done.");
+                    if (!quiet) Console.WriteLine("Pre-fill done.");
                     logger?.Log("Pre-fill done.");
                 }
             }

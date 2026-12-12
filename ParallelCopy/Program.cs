@@ -32,6 +32,8 @@ namespace ParallelCopy
         private static readonly Option<long> SizeOpt = new Option<long>("--size", () => 0L, "Destination size in bytes for --prealloc-only.");
         private static readonly Option<bool> RequireSvdOpt = new Option<bool>("--require-svd", () => false, "Fail with exit 8 instead of falling back to the zero-fill pre-allocation when SetFileValidData does not take effect. Use it wherever the instant allocation is a requirement rather than an optimisation.");
 
+        private static readonly Option<bool> ZeroFillOpt = new Option<bool>("--zero-fill", () => false, "Pre-allocate by writing zeros instead of SetFileValidData, and do not request SeManageVolumePrivilege. The destination then never exposes old disk content; costs one extra write of the full size. Not with --require-svd, --no-prealloc or --resume.");
+
         private static int Main(string[] args)
         {
             // Handle --version before System.CommandLine (avoids conflict with built-in --version)
@@ -43,19 +45,23 @@ namespace ParallelCopy
                 return 0;
             }
 
-            NativeMethods.EnableVolumeManagePrivilege();
+            // SeManageVolumePrivilege is no longer enabled here at startup:
+            // FileAllocator asks for it only on the SetFileValidData path, so
+            // runs that never call it (--zero-fill, --no-prealloc, --resume,
+            // --verify-only, --dry-run) leave the token unchanged.
 
             var rootCmd = new RootCommand("ParallelCopy v" + Version + " - parallel byte-range file copy")
             {
                 SourceOpt, DestOpt, ThreadsOpt, BufferMbOpt, RetriesOpt,
                 ForceOpt, ResumeOpt, NoCheckpointOpt, DeleteOnErrorOpt, DryRunOpt,
                 VerifyOpt, VerifyOnlyOpt, LogOpt, QuietOpt, VerboseOpt,
-                OverlappedOpt, NoPreallocOpt, PreallocOnlyOpt, SizeOpt, RequireSvdOpt
+                OverlappedOpt, NoPreallocOpt, PreallocOnlyOpt, SizeOpt, RequireSvdOpt, ZeroFillOpt
             };
 
             rootCmd.SetHandler(ctx =>
             {
                 var r = ctx.ParseResult;
+                bool quiet = r.GetValueForOption(QuietOpt);
 
                 // --prealloc-only runs where the source is unreachable by design,
                 // so it requires --dest and --size instead of --source.
@@ -64,14 +70,14 @@ namespace ParallelCopy
                 {
                     if (string.IsNullOrEmpty(r.GetValueForOption(DestOpt)))
                     {
-                        Console.WriteLine("ERROR: --dest is required for --prealloc-only.");
+                        if (!quiet) Console.WriteLine("ERROR: --dest is required for --prealloc-only.");
                         ctx.ExitCode = 3;
                         return;
                     }
                 }
                 else if (string.IsNullOrEmpty(r.GetValueForOption(SourceOpt)) || string.IsNullOrEmpty(r.GetValueForOption(DestOpt)))
                 {
-                    Console.WriteLine("ERROR: --source and --dest are required.");
+                    if (!quiet) Console.WriteLine("ERROR: --source and --dest are required.");
                     ctx.ExitCode = 3;
                     return;
                 }
@@ -97,7 +103,8 @@ namespace ParallelCopy
                     NoPrealloc = r.GetValueForOption(NoPreallocOpt),
                     PreallocOnly = preallocOnly,
                     Size = r.GetValueForOption(SizeOpt),
-                    RequireSvd = r.GetValueForOption(RequireSvdOpt)
+                    RequireSvd = r.GetValueForOption(RequireSvdOpt),
+                    ZeroFill = r.GetValueForOption(ZeroFillOpt)
                 };
 
                 ctx.ExitCode = FileCopyOrchestrator.Execute(options);
