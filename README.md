@@ -218,7 +218,7 @@ direction.
 
 ## Build
 
-Needs the .NET 8 SDK (pinned in `global.json`).
+Needs the .NET 10 SDK (pinned in `global.json`).
 
 ```powershell
 dotnet build                                     # Debug build
