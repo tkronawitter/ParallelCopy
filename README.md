@@ -97,7 +97,7 @@ ParallelCopy.exe --source D:\backups\db.mdf --dest E:\restore\db.mdf --quiet
 | `--no-prealloc` | false | Write into a destination that already exists at exactly the source size |
 | `--require-svd` | false | Fail with exit 8 instead of falling back to the zero-fill pre-allocation when `SetFileValidData` does not take effect |
 
-**Never point `--dest` at another name for the source file** (a UNC path, a mapped drive or a link), and check both paths before you use `--force`. The tool only compares the two path strings, so with `--force` it truncates the source.
+The tool refuses a destination that is the source file under another name (exit code 3). On file systems without file IDs it compares resolved paths only, see [SECURITY.md](SECURITY.md#paths-links-and-reparse-points).
 
 ### Resume an interrupted copy
 

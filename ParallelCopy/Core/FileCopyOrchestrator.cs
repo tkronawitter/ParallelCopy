@@ -222,11 +222,13 @@ namespace ParallelCopy.Core
 
             // Source readability + lock check
             long fileSize;
+            FileIdentity sourceIdentity;
             try
             {
                 using (var testStream = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.None))
                 {
                     fileSize = testStream.Length;
+                    sourceIdentity = FileIdentity.FromHandle(testStream.SafeFileHandle);
                 }
             }
             catch (IOException ex) when (ex.HResult == unchecked((int)0x80070020))
@@ -245,6 +247,46 @@ namespace ParallelCopy.Core
             {
                 WriteError("Source file is empty.", logger, options.Quiet);
                 return 3;
+            }
+
+            // The path compare above misses every other name for the source:
+            // 8.3 names, a UNC path to a local share, mapped or subst drives,
+            // links, junctions, hard links. With --force, pre-allocation would
+            // then truncate the source. Compare file identities before anything
+            // is written; a destination that does not exist cannot be the source.
+            if (File.Exists(destPath))
+            {
+                var destIdentity = FileIdentity.FromPath(destPath, out int openError);
+                if (destIdentity == null)
+                {
+                    logger?.Log("Same-file check: destination could not be opened for attribute access (err=" +
+                                openError + "); identity not compared.");
+                    // 2/3: the file vanished between File.Exists and the open,
+                    // so it cannot be the source. Anything else (access denied,
+                    // sharing) leaves the question open; under --force the next
+                    // step truncates, so refuse rather than guess.
+                    if (options.Force && openError != 2 && openError != 3)
+                    {
+                        WriteError("Cannot read the destination's file identity (Win32 error " + openError +
+                                   "), so it cannot be ruled out that it is the source file. Not overwriting it.", logger, options.Quiet);
+                        return 3;
+                    }
+                    if (options.Verbose)
+                        WriteWarning("Could not read the destination's file identity; source and destination were compared by path only.", logger, options.Quiet);
+                }
+                else
+                {
+                    var verdict = FileIdentity.Compare(sourceIdentity, destIdentity, out bool usedFallback);
+                    logger?.Log("Same-file check: source " + sourceIdentity + ", dest " + destIdentity +
+                                (usedFallback ? " (no file id, final paths compared)" : "") + " -> " + verdict);
+                    if (verdict == SameFileVerdict.Same)
+                    {
+                        WriteError("Source and destination are the same file.", logger, options.Quiet);
+                        return 3;
+                    }
+                    if (usedFallback && options.Verbose)
+                        WriteWarning("The file system reports no file ID; source and destination were compared by resolved path only.", logger, options.Quiet);
+                }
             }
 
             // Small files: single stream (parallel overhead not worth it below 1 GB)
